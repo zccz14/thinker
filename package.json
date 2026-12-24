@@ -1,0 +1,46 @@
+{
+  "name": "thinker",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Thinker (沉思者) — AI-native deep thinking & writing studio bound to Norm on Cloudflare Serverless.",
+  "type": "module",
+  "packageManager": "pnpm@10.15.0",
+  "scripts": {
+    "build": "cf build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "vitest run",
+    "check": "pnpm typecheck && pnpm test && pnpm build",
+    "dev": "cf dev",
+    "db:migrate:local": "cf d1 migrations apply 526c32cf-e1b0-4c98-a00f-5854323944c0 --local --dir migrations",
+    "db:migrate": "cf d1 migrations apply 526c32cf-e1b0-4c98-a00f-5854323944c0 --dir migrations",
+    "deploy": "pnpm build && cf deploy --prebuilt",
+    "attest": "node scripts/attest.mjs"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.102.8",
+    "@zccz14/ux": "^0.6.1",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "hono": "^4.13.14",
+    "lucide-react": "^1.42.0",
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6",
+    "react-router-dom": "^7.18.3",
+    "sonner": "^2.0.7",
+    "tailwind-merge": "^3.6.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.1",
+    "@cloudflare/workers-types": "^5.20261025.1",
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.0.0",
+    "cf": "1.0.0",
+    "tailwindcss": "^4.0.0",
+    "typescript": "~6.0.0",
+    "vite": "^8.0.0",
+    "vitest": "^5.0.5"
+  }
+}
