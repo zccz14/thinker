@@ -14,7 +14,8 @@
     "db:migrate:local": "cf d1 migrations apply 526c32cf-e1b0-4c98-a00f-5854323944c0 --local --dir migrations",
     "db:migrate": "cf d1 migrations apply 526c32cf-e1b0-4c98-a00f-5854323944c0 --dir migrations",
     "deploy": "pnpm build && cf deploy --prebuilt",
-    "attest": "node scripts/attest.mjs"
+    "attest": "node scripts/attest.mjs",
+    "sutra:check": "sutra check"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.102.8",
