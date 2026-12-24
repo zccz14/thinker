@@ -1,13 +1,18 @@
 import { Hono } from 'hono';
 import { requireNormApiKey, requireWorkspaceHash } from '../auth';
 import { DEFAULT_NORM_BASE_URL, MAX_JSON_BODY_BYTES, type Env } from '../env';
-import { fail, HttpError, readJsonBody } from '../http';
-import { computeDocumentStats, parseMarkup, type ThinkerBlock } from '../markup';
+import { fail, hashBlockText, HttpError, readJsonBody, redactSecrets } from '../http';
+import {
+  computeDocumentStats,
+  MAX_SUBTITLE_CHARS,
+  MAX_TITLE_CHARS,
+  parseMarkup,
+  type ThinkerBlock,
+} from '../markup';
 import {
   listNormModels,
   normRespond,
   normWebSearch,
-  stripReasoningMarkup,
   type NormSearchSource,
   type SearchModel,
 } from '../norm';
@@ -18,13 +23,13 @@ import {
   buildResearchSynthesisMessages,
   buildSearchPlanMessages,
   buildStructureAuditMessages,
-  clampText,
   detectContentLanguage,
   extractJsonFromModelOutput,
-  looksLikeChainOfThought,
+  sanitizeModelText,
   verifyEvidenceCards,
   type ContentLanguage,
   type DeductionPayload,
+  type DialoguePayload,
   type ResearchPayload,
   type StructureAuditPayload,
 } from '../prompts';
@@ -42,6 +47,24 @@ function readLang(raw: unknown): ContentLanguage {
   return raw === 'en' ? 'en' : 'zh';
 }
 
+function readOptionalTitle(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.length > MAX_TITLE_CHARS) {
+    fail(400, 'title_too_long', `Title exceeds ${MAX_TITLE_CHARS} characters`);
+  }
+  return trimmed;
+}
+
+function readOptionalSubtitle(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.length > MAX_SUBTITLE_CHARS) {
+    fail(400, 'subtitle_too_long', `Subtitle exceeds ${MAX_SUBTITLE_CHARS} characters`);
+  }
+  return trimmed;
+}
+
 function findBlockOrThrow(blocks: ThinkerBlock[], blockId: string): ThinkerBlock {
   const found = blocks.find((b) => b.id === blockId);
   if (!found) fail(404, 'block_not_found', `Block ${blockId} was not found in document`);
@@ -53,10 +76,13 @@ function findBlockOrThrow(blocks: ThinkerBlock[], blockId: string): ThinkerBlock
 
 function cleanStringList(raw: unknown, maxItems: number, maxItemChars: number): string[] {
   if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
-    .slice(0, maxItems)
-    .map((s) => clampText(s, maxItemChars));
+  const out: string[] = [];
+  for (const item of raw) {
+    if (out.length >= maxItems) break;
+    const cleaned = sanitizeModelText(item, maxItemChars);
+    if (cleaned) out.push(cleaned);
+  }
+  return out;
 }
 
 async function parseStructuredOrRepair(options: {
@@ -68,54 +94,51 @@ async function parseStructuredOrRepair(options: {
   lang: ContentLanguage;
   sessionId: string;
   fetcher: typeof fetch;
-  allowPlainTextFallback?: boolean;
+  validate: (parsed: Record<string, unknown>) => boolean;
 }): Promise<{
-  parsed: Record<string, unknown> | null;
-  fallbackText?: string;
+  parsed: Record<string, unknown>;
   extraCostNanos: number;
 }> {
   try {
-    return {
-      parsed: extractJsonFromModelOutput(options.rawContent),
-      extraCostNanos: 0,
-    };
-  } catch {
-    let extraCostNanos = 0;
-    try {
-      const repairRes = await normRespond(
-        options.base,
-        options.apiKey,
-        {
-          model: options.model,
-          messages: buildJsonRepairMessages(options.rawContent, options.schemaHint, options.lang),
-          temperature: 0.1,
-          maxTokens: 2200,
-          jsonMode: true,
-          sessionId: `${options.sessionId}:repair`,
-        },
-        options.fetcher,
-      );
-      extraCostNanos += repairRes.costNanos;
-      return {
-        parsed: extractJsonFromModelOutput(repairRes.content),
-        extraCostNanos,
-      };
-    } catch {
-      if (options.allowPlainTextFallback && !looksLikeChainOfThought(options.rawContent)) {
-        const cleaned = clampText(stripReasoningMarkup(options.rawContent), 320);
-        if (cleaned) {
-          return { parsed: null, fallbackText: cleaned, extraCostNanos };
-        }
-      }
-      fail(
-        502,
-        'model_invalid_structured_output',
-        options.lang === 'zh'
-          ? '模型输出了未完成或非结构化的推理过程，未写入侧栏。请重试或切换更稳定的模型。'
-          : 'Model returned incomplete or unstructured reasoning instead of a concise result. Please retry or switch models.',
-      );
+    const parsed = extractJsonFromModelOutput(options.rawContent);
+    if (options.validate(parsed)) {
+      return { parsed, extraCostNanos: 0 };
     }
+  } catch {
+    // fall through to single strict repair attempt
   }
+
+  let extraCostNanos = 0;
+  try {
+    const repairRes = await normRespond(
+      options.base,
+      options.apiKey,
+      {
+        model: options.model,
+        messages: buildJsonRepairMessages(options.rawContent, options.schemaHint, options.lang),
+        temperature: 0.1,
+        maxTokens: 2200,
+        jsonMode: true,
+        sessionId: `${options.sessionId}:repair`,
+      },
+      options.fetcher,
+    );
+    extraCostNanos += repairRes.costNanos;
+    const repaired = extractJsonFromModelOutput(repairRes.content);
+    if (options.validate(repaired)) {
+      return { parsed: repaired, extraCostNanos };
+    }
+  } catch {
+    // fail closed below without persisting invalid or CoT output
+  }
+
+  fail(
+    502,
+    'model_invalid_structured_output',
+    options.lang === 'zh'
+      ? '模型输出了未完成、空字段或非结构化的推理过程，未写入侧栏。请重试或切换更稳定的模型。'
+      : 'Model returned incomplete, empty, or unstructured output instead of a valid result. Please retry or switch models.',
+  );
 }
 
 export function createAiRoutes(options: AiRouteOptions = {}) {
@@ -139,6 +162,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       userFocus?: unknown;
       lang?: unknown;
       title?: unknown;
+      subtitle?: unknown;
       markup?: unknown;
     }>(c.req.raw, MAX_JSON_BODY_BYTES);
 
@@ -155,12 +179,15 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     if (!storedDoc) fail(404, 'document_not_found', 'Document not found');
 
     const markup = body.markup ? parseMarkup(body.markup) : storedDoc.markup;
-    const title = typeof body.title === 'string' ? body.title : storedDoc.title;
+    const title = readOptionalTitle(body.title, storedDoc.title);
+    const subtitle = readOptionalSubtitle(body.subtitle, storedDoc.subtitle);
     const block = findBlockOrThrow(markup.blocks, blockId);
+    const blockTextHash = hashBlockText(block.text);
     const lang = detectContentLanguage({
       targetText: block.text,
       userInput: userFocus,
       title,
+      subtitle,
       blocks: markup.blocks,
       fallback: uiLang,
     });
@@ -171,7 +198,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
 
     let queries: string[] = [];
     try {
-      const planMessages = buildSearchPlanMessages(title, block, markup, userFocus, lang);
+      const planMessages = buildSearchPlanMessages(title, block, markup, userFocus, lang, subtitle);
       const planRes = await normRespond(
         base,
         apiKey,
@@ -189,8 +216,8 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       const parsed = extractJsonFromModelOutput(planRes.content);
       if (Array.isArray(parsed.queries)) {
         queries = parsed.queries
-          .filter((q): q is string => typeof q === 'string' && q.trim().length > 0)
-          .map((q) => q.trim().slice(0, 110))
+          .map((q) => sanitizeModelText(q, 110))
+          .filter((q) => q.length > 0)
           .slice(0, 3);
       }
     } catch {
@@ -234,14 +261,19 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
         } else {
           const msg =
             item.reason instanceof HttpError
-              ? item.reason.message
-              : item.reason instanceof Error
-                ? item.reason.message
-                : 'Search failed';
+              ? redactSecrets(item.reason.message)
+              : 'Live web search failed';
           errors.push(msg);
         }
       }
-      if (collectedSources.length === 0 && errors.length > 0) searchWarning = errors[0];
+      if (collectedSources.length === 0 && errors.length > 0) {
+        searchWarning = errors[0];
+      } else if (collectedSources.length === 0) {
+        searchWarning =
+          lang === 'zh'
+            ? '联网检索未返回任何可验证来源；下方仅为离线证伪分析，不可直接作为事实证据采纳。'
+            : 'Live search returned no verifiable sources; showing offline falsification analysis only (not adoptable as empirical evidence).';
+      }
     } else {
       searchWarning =
         lang === 'zh'
@@ -251,6 +283,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
 
     const synthMessages = buildResearchSynthesisMessages({
       title,
+      subtitle,
       block,
       markup,
       userFocus,
@@ -283,45 +316,45 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       lang,
       sessionId: `${documentId}:${blockId}`,
       fetcher,
-      allowPlainTextFallback: true,
+      validate: (p) => sanitizeModelText(p.verdictSummary, 320).length > 0,
     });
     totalCostNanos += structured.extraCostNanos;
 
-    const parsedSynth = structured.parsed ?? {};
-    const evidenceCards = verifyEvidenceCards(parsedSynth.evidenceCards, collectedSources);
-    const confidence =
-      parsedSynth.confidence === 'high' ||
-      parsedSynth.confidence === 'medium' ||
-      parsedSynth.confidence === 'low'
+    const parsedSynth = structured.parsed;
+    const offlineAnalysis = collectedSources.length === 0;
+    const evidenceCards = offlineAnalysis
+      ? []
+      : verifyEvidenceCards(parsedSynth.evidenceCards, collectedSources);
+    const confidence: ResearchPayload['confidence'] = offlineAnalysis
+      ? 'low'
+      : parsedSynth.confidence === 'high' ||
+          parsedSynth.confidence === 'medium' ||
+          parsedSynth.confidence === 'low'
         ? parsedSynth.confidence
-        : collectedSources.length > 0
+        : evidenceCards.length > 0
           ? 'medium'
           : 'low';
-
-    const rawSummary =
-      typeof parsedSynth.verdictSummary === 'string' && parsedSynth.verdictSummary.trim()
-        ? parsedSynth.verdictSummary
-        : (structured.fallbackText ?? '');
 
     const payload: ResearchPayload = {
       queries,
       searchModelUsed: activeSearchModel,
       ...(searchWarning ? { searchWarning } : {}),
-      verdictSummary: clampText(rawSummary, 320),
+      ...(offlineAnalysis ? { offlineAnalysis: true } : {}),
+      verdictSummary: sanitizeModelText(parsedSynth.verdictSummary, 320),
       confidence,
       evidenceCards,
       blindSpots: cleanStringList(parsedSynth.blindSpots, 3, 140),
       followUpQuestions: cleanStringList(parsedSynth.followUpQuestions, 2, 140),
-      candidateSnippet:
-        typeof parsedSynth.candidateSnippet === 'string'
-          ? clampText(parsedSynth.candidateSnippet, 280)
-          : '',
+      candidateSnippet: offlineAnalysis
+        ? ''
+        : sanitizeModelText(parsedSynth.candidateSnippet, 280),
       rawSourcesCount: collectedSources.length,
     };
 
     const entry = await saveWorkbenchEntry(c.env.DB, workspaceHash, {
       documentId,
       blockId,
+      blockTextHash,
       kind: 'research',
       prompt: userFocus || block.text.slice(0, 280),
       payload,
@@ -342,6 +375,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       userPrompt?: unknown;
       lang?: unknown;
       title?: unknown;
+      subtitle?: unknown;
       markup?: unknown;
     }>(c.req.raw, MAX_JSON_BODY_BYTES);
 
@@ -359,12 +393,15 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     if (!storedDoc) fail(404, 'document_not_found', 'Document not found');
 
     const markup = body.markup ? parseMarkup(body.markup) : storedDoc.markup;
-    const title = typeof body.title === 'string' ? body.title : storedDoc.title;
+    const title = readOptionalTitle(body.title, storedDoc.title);
+    const subtitle = readOptionalSubtitle(body.subtitle, storedDoc.subtitle);
     const block = findBlockOrThrow(markup.blocks, blockId);
+    const blockTextHash = hashBlockText(block.text);
     const lang = detectContentLanguage({
       targetText: block.text,
       userInput: userPrompt,
       title,
+      subtitle,
       blocks: markup.blocks,
       fallback: uiLang,
     });
@@ -372,6 +409,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
 
     const messages = buildDeductionMessages({
       title,
+      subtitle,
       block,
       markup,
       userPrompt,
@@ -404,49 +442,57 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       lang,
       sessionId: `${documentId}:${blockId}`,
       fetcher,
-      allowPlainTextFallback: false,
+      validate: (p) =>
+        Array.isArray(p.branches) &&
+        p.branches.some(
+          (item) =>
+            Boolean(item && typeof item === 'object') &&
+            (sanitizeModelText((item as Record<string, unknown>).hypothesis, 220).length > 0 ||
+              sanitizeModelText((item as Record<string, unknown>).candidateSnippet, 280).length > 0),
+        ),
     });
 
-    const parsed = structured.parsed ?? {};
+    const parsed = structured.parsed;
     const rawBranches = Array.isArray(parsed.branches) ? parsed.branches : [];
     const branches = rawBranches
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((b) => {
+        const hypothesis = sanitizeModelText(b.hypothesis, 220);
+        const candidateSnippet = sanitizeModelText(b.candidateSnippet, 280) || hypothesis;
+        return { raw: b, hypothesis, candidateSnippet };
+      })
+      .filter((item) => item.hypothesis.length > 0 || item.candidateSnippet.length > 0)
       .slice(0, 5)
-      .map((b, idx) => {
-        const hypothesis = clampText(typeof b.hypothesis === 'string' ? b.hypothesis : '', 220);
-        const rawSnippet =
-          typeof b.candidateSnippet === 'string' && b.candidateSnippet.trim()
-            ? b.candidateSnippet
-            : hypothesis;
-        return {
-          id: typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `br_${idx + 1}`,
-          axis: clampText(
-            typeof b.axis === 'string' && b.axis.trim()
-              ? b.axis
-              : lang === 'zh'
-                ? `维度 ${String.fromCharCode(65 + idx)}`
-                : `Axis ${String.fromCharCode(65 + idx)}`,
-            40,
-          ),
-          title: clampText(
-            typeof b.title === 'string' && b.title.trim() ? b.title : `Branch ${idx + 1}`,
-            80,
-          ),
-          hypothesis,
-          reasoningChain: cleanStringList(b.reasoningChain, 4, 140),
-          assumptions: cleanStringList(b.assumptions, 3, 120),
-          blindSpot: clampText(typeof b.blindSpot === 'string' ? b.blindSpot : '', 180),
-          falsificationTest: clampText(
-            typeof b.falsificationTest === 'string' ? b.falsificationTest : '',
-            180,
-          ),
-          candidateSnippet: clampText(rawSnippet, 280),
-        };
-      });
+      .map(({ raw: b, hypothesis, candidateSnippet }, idx) => ({
+        // Server always enforces deterministic unique branch IDs to prevent duplicate React keys/selection collisions
+        id: `br_${idx + 1}`,
+        axis:
+          sanitizeModelText(b.axis, 40) ||
+          (lang === 'zh'
+            ? `维度 ${String.fromCharCode(65 + idx)}`
+            : `Axis ${String.fromCharCode(65 + idx)}`),
+        title: sanitizeModelText(b.title, 80) || `Branch ${idx + 1}`,
+        hypothesis: hypothesis || candidateSnippet,
+        reasoningChain: cleanStringList(b.reasoningChain, 4, 140),
+        assumptions: cleanStringList(b.assumptions, 3, 120),
+        blindSpot: sanitizeModelText(b.blindSpot, 180),
+        falsificationTest: sanitizeModelText(b.falsificationTest, 180),
+        candidateSnippet,
+      }));
+
+    if (branches.length === 0) {
+      fail(
+        502,
+        'model_invalid_structured_output',
+        lang === 'zh'
+          ? '模型未返回有效候选猜想分支，请重试或切换模型。'
+          : 'Model returned no usable deduction branches. Please retry or switch models.',
+      );
+    }
 
     const payload: DeductionPayload = {
-      coreTension: clampText(typeof parsed.coreTension === 'string' ? parsed.coreTension : '', 220),
-      framingNote: clampText(typeof parsed.framingNote === 'string' ? parsed.framingNote : '', 200),
+      coreTension: sanitizeModelText(parsed.coreTension, 220),
+      framingNote: sanitizeModelText(parsed.framingNote, 200),
       branches,
       missingVariables: cleanStringList(parsed.missingVariables, 3, 140),
     };
@@ -454,6 +500,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     const entry = await saveWorkbenchEntry(c.env.DB, workspaceHash, {
       documentId,
       blockId,
+      blockTextHash,
       kind: 'deduction',
       prompt: userPrompt || block.text.slice(0, 280),
       payload,
@@ -475,6 +522,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       history?: unknown;
       lang?: unknown;
       title?: unknown;
+      subtitle?: unknown;
       markup?: unknown;
     }>(c.req.raw, MAX_JSON_BODY_BYTES);
 
@@ -492,12 +540,15 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     if (!storedDoc) fail(404, 'document_not_found', 'Document not found');
 
     const markup = body.markup ? parseMarkup(body.markup) : storedDoc.markup;
-    const title = typeof body.title === 'string' ? body.title : storedDoc.title;
+    const title = readOptionalTitle(body.title, storedDoc.title);
+    const subtitle = readOptionalSubtitle(body.subtitle, storedDoc.subtitle);
     const block = findBlockOrThrow(markup.blocks, blockId);
+    const blockTextHash = hashBlockText(block.text);
     const lang = detectContentLanguage({
       targetText: block.text,
       userInput: message,
       title,
+      subtitle,
       blocks: markup.blocks,
       fallback: uiLang,
     });
@@ -518,10 +569,12 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
               ),
           )
           .slice(-10)
+          .map((h) => ({ role: h.role, content: h.content.slice(0, 2000) }))
       : [];
 
     const messages = buildDialogueMessages({
       title,
+      subtitle,
       block,
       markup,
       history,
@@ -555,29 +608,22 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       lang,
       sessionId: `${documentId}:${blockId}`,
       fetcher,
-      allowPlainTextFallback: true,
+      validate: (p) => sanitizeModelText(p.reply, 900).length > 0,
     });
 
-    const parsed = structured.parsed ?? {};
-    const rawReply =
-      typeof parsed.reply === 'string' && parsed.reply.trim()
-        ? parsed.reply
-        : (structured.fallbackText ?? '');
-
-    const payload = {
+    const parsed = structured.parsed;
+    const candidateSnippet = sanitizeModelText(parsed.candidateSnippet, 280);
+    const payload: DialoguePayload = {
       userMessage: message,
-      reply: clampText(rawReply, 900),
-      candidateSnippet:
-        typeof parsed.candidateSnippet === 'string' && parsed.candidateSnippet.trim()
-          ? clampText(parsed.candidateSnippet, 280)
-          : null,
-      sharpQuestion:
-        typeof parsed.sharpQuestion === 'string' ? clampText(parsed.sharpQuestion, 180) : '',
+      reply: sanitizeModelText(parsed.reply, 900),
+      candidateSnippet: candidateSnippet || null,
+      sharpQuestion: sanitizeModelText(parsed.sharpQuestion, 180),
     };
 
     const entry = await saveWorkbenchEntry(c.env.DB, workspaceHash, {
       documentId,
       blockId,
+      blockTextHash,
       kind: 'dialogue',
       prompt: message,
       payload,
@@ -596,6 +642,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       model?: unknown;
       lang?: unknown;
       title?: unknown;
+      subtitle?: unknown;
       markup?: unknown;
     }>(c.req.raw, MAX_JSON_BODY_BYTES);
 
@@ -610,7 +657,8 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     if (!storedDoc) fail(404, 'document_not_found', 'Document not found');
 
     const markup = body.markup ? parseMarkup(body.markup) : storedDoc.markup;
-    const title = typeof body.title === 'string' ? body.title : storedDoc.title;
+    const title = readOptionalTitle(body.title, storedDoc.title);
+    const subtitle = readOptionalSubtitle(body.subtitle, storedDoc.subtitle);
     const stats = computeDocumentStats(markup);
     if (stats.totalChars < 20) {
       fail(400, 'document_too_short', 'Write a few sentences before running a structure audit');
@@ -618,12 +666,13 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
 
     const lang = detectContentLanguage({
       title,
+      subtitle,
       blocks: markup.blocks,
       fallback: uiLang,
     });
 
     const base = normBase(c.env);
-    const messages = buildStructureAuditMessages({ title, markup, stats, lang });
+    const messages = buildStructureAuditMessages({ title, subtitle, markup, stats, lang });
     const res = await normRespond(
       base,
       apiKey,
@@ -648,10 +697,10 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       lang,
       sessionId: `${documentId}:audit`,
       fetcher,
-      allowPlainTextFallback: true,
+      validate: (p) => sanitizeModelText(p.overallSummary, 320).length > 0,
     });
 
-    const parsed = structured.parsed ?? {};
+    const parsed = structured.parsed;
     const parseIssues = (raw: unknown): StructureAuditPayload['argumentSplits'] =>
       Array.isArray(raw)
         ? raw
@@ -659,22 +708,18 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
             .slice(0, 5)
             .map((i) => ({
               blockId: typeof i.blockId === 'string' ? i.blockId.trim() : '',
-              section: clampText(typeof i.section === 'string' ? i.section : '', 70),
+              section: sanitizeModelText(i.section, 70),
               severity: (i.severity === 'high' || i.severity === 'medium' || i.severity === 'low'
                 ? i.severity
                 : 'medium') as 'high' | 'medium' | 'low',
-              issue: clampText(typeof i.issue === 'string' ? i.issue : '', 200),
-              suggestion: clampText(typeof i.suggestion === 'string' ? i.suggestion : '', 200),
+              issue: sanitizeModelText(i.issue, 200),
+              suggestion: sanitizeModelText(i.suggestion, 200),
             }))
+            .filter((i) => i.issue.length > 0 || i.suggestion.length > 0)
         : [];
 
-    const rawSummary =
-      typeof parsed.overallSummary === 'string' && parsed.overallSummary.trim()
-        ? parsed.overallSummary
-        : (structured.fallbackText ?? '');
-
     const payload: StructureAuditPayload = {
-      overallSummary: clampText(rawSummary, 320),
+      overallSummary: sanitizeModelText(parsed.overallSummary, 320),
       thesisClarity:
         parsed.thesisClarity === 'sharp' ||
         parsed.thesisClarity === 'mixed' ||
@@ -687,9 +732,14 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       nextActions: cleanStringList(parsed.nextActions, 4, 160),
     };
 
+    const docFingerprint = hashBlockText(
+      [title, subtitle, ...markup.blocks.map((b) => `${b.id}:${b.kind}:${b.depth}:${b.text}`)].join('\n'),
+    );
+
     const entry = await saveWorkbenchEntry(c.env.DB, workspaceHash, {
       documentId,
       blockId: '__document__',
+      blockTextHash: docFingerprint,
       kind: 'audit',
       prompt: 'Full-document structure audit',
       payload,

@@ -9,7 +9,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { useI18n, type DictKey } from '../lib/i18n';
-import type { BlockKind, Citation, WorkbenchKind } from '../lib/markup';
+import { sanitizeHttpUrl, type BlockKind, type Citation, type WorkbenchKind } from '../lib/markup';
 import { Badge, Button, cn } from './ui/primitives';
 
 export interface EvidenceCardData {
@@ -27,6 +27,7 @@ export interface ResearchPayload {
   queries: string[];
   searchModelUsed: string | null;
   searchWarning?: string;
+  offlineAnalysis?: boolean;
   verdictSummary: string;
   confidence: 'high' | 'medium' | 'low';
   evidenceCards: EvidenceCardData[];
@@ -360,16 +361,28 @@ export function EvidenceSelectCard({
             <Badge variant={card.verdict === 'challenges' ? 'destructive' : 'outline'}>
               {t(`verdict_${card.verdict}` as DictKey)}
             </Badge>
-            <a
-              href={card.sourceUrl}
-              target="_blank"
-              rel="noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="inline-flex max-w-[180px] items-center gap-1 truncate text-[11px] text-[var(--muted-foreground)] underline decoration-[var(--border)] underline-offset-2 hover:text-[var(--foreground)]"
-            >
-              <span className="truncate">{card.sourceTitle}</span>
-              <ExternalLink className="h-2.5 w-2.5 shrink-0" />
-            </a>
+            {(() => {
+              const safeUrl = sanitizeHttpUrl(card.sourceUrl);
+              if (!safeUrl) {
+                return (
+                  <span className="inline-flex max-w-[180px] items-center gap-1 truncate text-[11px] text-[var(--muted-foreground)]">
+                    <span className="truncate">{card.sourceTitle}</span>
+                  </span>
+                );
+              }
+              return (
+                <a
+                  href={safeUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex max-w-[180px] items-center gap-1 truncate text-[11px] text-[var(--muted-foreground)] underline decoration-[var(--border)] underline-offset-2 hover:text-[var(--foreground)]"
+                >
+                  <span className="truncate">{card.sourceTitle}</span>
+                  <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                </a>
+              );
+            })()}
           </div>
 
           <div className="font-medium leading-snug text-[var(--foreground)]">{card.headline}</div>
@@ -451,17 +464,23 @@ export function EvidenceSelectCard({
             </p>
           </div>
 
-          <div className="flex items-center justify-between pt-0.5">
-            <a
-              href={card.sourceUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 text-[11px] font-medium underline decoration-[var(--border)] underline-offset-2 hover:decoration-[var(--foreground)]"
-            >
-              <span>{t('openOriginalSource')}</span>
-              <ExternalLink className="h-3 w-3" />
-            </a>
-          </div>
+          {(() => {
+            const safeUrl = sanitizeHttpUrl(card.sourceUrl);
+            if (!safeUrl) return null;
+            return (
+              <div className="flex items-center justify-between pt-0.5">
+                <a
+                  href={safeUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium underline decoration-[var(--border)] underline-offset-2 hover:decoration-[var(--foreground)]"
+                >
+                  <span>{t('openOriginalSource')}</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+            );
+          })()}
         </div>
       )}
     </div>

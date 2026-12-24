@@ -19,20 +19,33 @@ export const documentRoutes = new Hono<{ Bindings: Env }>();
 
 documentRoutes.get('/documents', async (c) => {
   const workspaceHash = await requireWorkspaceHash(c.req.raw);
-  const items = await listDocuments(c.env.DB, workspaceHash);
-  return c.json({ items });
+  const rawLimit = c.req.query('limit');
+  const limit = rawLimit ? Number(rawLimit) : undefined;
+  const cursor = c.req.query('cursor')?.trim() || undefined;
+  const page = await listDocuments(c.env.DB, workspaceHash, {
+    limit: limit && Number.isFinite(limit) ? limit : undefined,
+    cursor,
+  });
+  return c.json(page);
 });
 
 documentRoutes.post('/documents', async (c) => {
   const workspaceHash = await requireWorkspaceHash(c.req.raw);
-  const body = await readJsonBody<{ title?: unknown; subtitle?: unknown; markup?: unknown }>(
-    c.req.raw,
-    MAX_JSON_BODY_BYTES,
-  );
-  const title = typeof body.title === 'string' ? body.title : 'Untitled Essay';
+  const body = await readJsonBody<{
+    title?: unknown;
+    subtitle?: unknown;
+    markup?: unknown;
+    isSample?: unknown;
+  }>(c.req.raw, MAX_JSON_BODY_BYTES);
+  const title = typeof body.title === 'string' ? body.title : 'Untitled Proof';
   const subtitle = typeof body.subtitle === 'string' ? body.subtitle : '';
-  const markup = parseMarkup(body.markup);
-  const doc = await createDocument(c.env.DB, workspaceHash, { title, subtitle, markup });
+  const markup = parseMarkup(body.markup, { strictUrls: true });
+  const doc = await createDocument(c.env.DB, workspaceHash, {
+    title,
+    subtitle,
+    markup,
+    skipStyleSync: body.isSample === true,
+  });
   return c.json({ document: doc, stats: computeDocumentStats(doc.markup) }, 201);
 });
 
@@ -52,19 +65,24 @@ documentRoutes.put('/documents/:id', async (c) => {
     markup?: unknown;
     expectedRevision?: unknown;
   }>(c.req.raw, MAX_JSON_BODY_BYTES);
-  const title = typeof body.title === 'string' ? body.title : 'Untitled Essay';
+
+  if (
+    typeof body.expectedRevision !== 'number' ||
+    !Number.isInteger(body.expectedRevision) ||
+    body.expectedRevision < 1
+  ) {
+    fail(400, 'invalid_revision', 'expectedRevision must be a positive integer');
+  }
+
+  const title = typeof body.title === 'string' ? body.title : 'Untitled Proof';
   const subtitle = typeof body.subtitle === 'string' ? body.subtitle : '';
-  const markup = parseMarkup(body.markup);
-  const expectedRevision =
-    typeof body.expectedRevision === 'number' && Number.isInteger(body.expectedRevision)
-      ? body.expectedRevision
-      : undefined;
+  const markup = parseMarkup(body.markup, { strictUrls: true });
 
   const doc = await updateDocument(c.env.DB, workspaceHash, c.req.param('id'), {
     title,
     subtitle,
     markup,
-    expectedRevision,
+    expectedRevision: body.expectedRevision,
   });
   return c.json({ document: doc, stats: computeDocumentStats(doc.markup) });
 });

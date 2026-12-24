@@ -22,6 +22,10 @@ import {
 import { useI18n, type DictKey } from '../lib/i18n';
 import {
   BLOCK_KINDS,
+  MAX_BLOCK_CHARS,
+  MAX_SUBTITLE_CHARS,
+  MAX_TITLE_CHARS,
+  sanitizeHttpUrl,
   type BlockDepth,
   type BlockKind,
   type ThinkerBlock,
@@ -34,6 +38,7 @@ function AutoResizeTextarea({
   onKeyDown,
   onFocus,
   placeholder,
+  maxLength,
   className,
   textareaRef,
 }: {
@@ -42,6 +47,7 @@ function AutoResizeTextarea({
   onKeyDown?: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
   onFocus?: () => void;
   placeholder?: string;
+  maxLength?: number;
   className?: string;
   textareaRef?: (el: HTMLTextAreaElement | null) => void;
 }) {
@@ -78,6 +84,7 @@ function AutoResizeTextarea({
       onKeyDown={onKeyDown}
       onFocus={onFocus}
       placeholder={placeholder}
+      maxLength={maxLength}
       className={cn(
         'w-full resize-none overflow-hidden bg-transparent outline-none placeholder:text-[var(--muted-foreground)]/60',
         className,
@@ -215,6 +222,8 @@ export function EssayCanvas({
     block: ThinkerBlock,
     index: number,
   ) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
     if (e.key === 'Tab') {
       e.preventDefault();
       if (e.shiftKey) {
@@ -244,9 +253,9 @@ export function EssayCanvas({
         onUpdateBlockDepth(block.id, (block.depth - 1) as BlockDepth);
         return;
       }
-      const prev = blocks[index - 1];
+      const neighbor = blocks[index - 1] ?? blocks[index + 1];
       onDeleteBlock(block.id);
-      if (prev) setPendingFocusId(prev.id);
+      if (neighbor) setPendingFocusId(neighbor.id);
       return;
     }
 
@@ -305,15 +314,27 @@ export function EssayCanvas({
         <AutoResizeTextarea
           value={title}
           onChange={onChangeTitle}
+          maxLength={MAX_TITLE_CHARS}
           placeholder={t('titlePlaceholder')}
           className="text-2xl font-bold leading-snug tracking-tight sm:text-[28px]"
         />
+        {title.length >= Math.floor(MAX_TITLE_CHARS * 0.85) && (
+          <div className="text-right font-mono text-[10px] text-[var(--muted-foreground)]">
+            {title.length}/{MAX_TITLE_CHARS}
+          </div>
+        )}
         <AutoResizeTextarea
           value={subtitle}
           onChange={onChangeSubtitle}
+          maxLength={MAX_SUBTITLE_CHARS}
           placeholder={t('subtitlePlaceholder')}
           className="text-sm leading-relaxed text-[var(--muted-foreground)]"
         />
+        {subtitle.length >= Math.floor(MAX_SUBTITLE_CHARS * 0.85) && (
+          <div className="text-right font-mono text-[10px] text-[var(--muted-foreground)]">
+            {subtitle.length}/{MAX_SUBTITLE_CHARS}
+          </div>
+        )}
       </div>
 
       {/* Proof Steps Chain */}
@@ -539,7 +560,9 @@ export function EssayCanvas({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
+                        const neighbor = blocks[index - 1] ?? blocks[index + 1];
                         onDeleteBlock(block.id);
+                        if (neighbor) setPendingFocusId(neighbor.id);
                       }}
                       title={t('deleteBlock')}
                       className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--destructive)] cursor-pointer"
@@ -560,6 +583,7 @@ export function EssayCanvas({
                 onChange={(val) => handleSmartTextChange(block, val)}
                 onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
                 onFocus={() => onFocusBlock(block.id)}
+                maxLength={MAX_BLOCK_CHARS}
                 placeholder={index === 0 ? t('blockPlaceholder') : ''}
                 className={blockTypography(block.kind)}
               />
@@ -567,19 +591,32 @@ export function EssayCanvas({
               {/* Grounded Citations attached to Evidence nodes */}
               {block.aiSource?.sources && block.aiSource.sources.length > 0 && (
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  {block.aiSource.sources.map((src, i) => (
-                    <a
-                      key={i}
-                      href={src.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      onClick={(e) => e.stopPropagation()}
-                      className="inline-flex max-w-[260px] items-center gap-1 rounded border border-[var(--border)] bg-[var(--background)] px-2 py-0.5 text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
-                    >
-                      <span className="truncate">{src.title || src.url}</span>
-                      <ExternalLink className="h-2.5 w-2.5 shrink-0" />
-                    </a>
-                  ))}
+                  {block.aiSource.sources.map((src, i) => {
+                    const safeUrl = sanitizeHttpUrl(src.url);
+                    if (!safeUrl) {
+                      return (
+                        <span
+                          key={i}
+                          className="inline-flex max-w-[260px] items-center gap-1 rounded border border-[var(--border)] bg-[var(--background)] px-2 py-0.5 text-[11px] text-[var(--muted-foreground)]"
+                        >
+                          <span className="truncate">{src.title || src.url}</span>
+                        </span>
+                      );
+                    }
+                    return (
+                      <a
+                        key={i}
+                        href={safeUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex max-w-[260px] items-center gap-1 rounded border border-[var(--border)] bg-[var(--background)] px-2 py-0.5 text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                      >
+                        <span className="truncate">{src.title || safeUrl}</span>
+                        <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                      </a>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -641,18 +678,25 @@ export function EssayCanvas({
                   {t('sourcesVerified')}
                 </div>
                 <ul className="space-y-1 text-xs">
-                  {inspectBlock.aiSource.sources.map((src, i) => (
-                    <li key={i}>
-                      <a
-                        href={src.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="underline decoration-[var(--border)] underline-offset-2 hover:decoration-[var(--foreground)]"
-                      >
-                        {src.title || src.url}
-                      </a>
-                    </li>
-                  ))}
+                  {inspectBlock.aiSource.sources.map((src, i) => {
+                    const safeUrl = sanitizeHttpUrl(src.url);
+                    return (
+                      <li key={i}>
+                        {safeUrl ? (
+                          <a
+                            href={safeUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="underline decoration-[var(--border)] underline-offset-2 hover:decoration-[var(--foreground)]"
+                          >
+                            {src.title || safeUrl}
+                          </a>
+                        ) : (
+                          <span>{src.title || src.url}</span>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             )}

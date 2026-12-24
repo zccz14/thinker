@@ -1,4 +1,4 @@
-import type { DocumentStats, ThinkerMarkupV1 } from './markup';
+import type { DocumentStats, ThinkerMarkupV2 } from './markup';
 
 export interface DocumentSummary {
   id: string;
@@ -11,11 +11,16 @@ export interface DocumentSummary {
   charCount: number;
 }
 
+export interface DocumentListPage {
+  items: DocumentSummary[];
+  nextCursor: string | null;
+}
+
 export interface DocumentRecord {
   id: string;
   title: string;
   subtitle: string;
-  markup: ThinkerMarkupV1;
+  markup: ThinkerMarkupV2;
   revision: number;
   createdAt: number;
   updatedAt: number;
@@ -25,6 +30,7 @@ export interface WorkbenchEntryRecord {
   id: string;
   documentId: string;
   blockId: string;
+  blockTextHash: string;
   kind: 'research' | 'deduction' | 'dialogue' | 'audit';
   prompt: string;
   payload: unknown;
@@ -54,11 +60,13 @@ export interface NormModelsResponse {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly details?: unknown;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details?: unknown) {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -69,6 +77,7 @@ async function requestJson<T>(
     workspaceToken?: string;
     normApiKey?: string;
     body?: unknown;
+    signal?: AbortSignal;
   } = {},
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
@@ -79,6 +88,7 @@ async function requestJson<T>(
   const res = await fetch(path, {
     method: options.method ?? 'GET',
     headers,
+    signal: options.signal,
     ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
   });
 
@@ -94,18 +104,28 @@ async function requestJson<T>(
     const code = typeof parsed.error === 'string' ? parsed.error : `http_${res.status}`;
     const msg =
       typeof parsed.message === 'string' ? parsed.message : `Request failed (${res.status})`;
-    throw new ApiError(res.status, code, msg);
+    throw new ApiError(res.status, code, msg, parsed.details);
   }
   return parsed as T;
 }
 
-export function listDocumentsApi(workspaceToken: string) {
-  return requestJson<{ items: DocumentSummary[] }>('/api/documents', { workspaceToken });
+export function listDocumentsApi(
+  workspaceToken: string,
+  options: { limit?: number; cursor?: string | null; signal?: AbortSignal } = {},
+) {
+  const params = new URLSearchParams();
+  if (options.limit) params.set('limit', String(options.limit));
+  if (options.cursor) params.set('cursor', options.cursor);
+  const qs = params.toString();
+  return requestJson<DocumentListPage>(`/api/documents${qs ? `?${qs}` : ''}`, {
+    workspaceToken,
+    signal: options.signal,
+  });
 }
 
 export function createDocumentApi(
   workspaceToken: string,
-  payload: { title: string; subtitle: string; markup: ThinkerMarkupV1 },
+  payload: { title: string; subtitle: string; markup: ThinkerMarkupV2; isSample?: boolean },
 ) {
   return requestJson<{ document: DocumentRecord; stats: DocumentStats }>('/api/documents', {
     method: 'POST',
@@ -114,12 +134,16 @@ export function createDocumentApi(
   });
 }
 
-export function getDocumentApi(workspaceToken: string, id: string) {
+export function getDocumentApi(
+  workspaceToken: string,
+  id: string,
+  signal?: AbortSignal,
+) {
   return requestJson<{
     document: DocumentRecord;
     stats: DocumentStats;
     workbench: WorkbenchEntryRecord[];
-  }>(`/api/documents/${encodeURIComponent(id)}`, { workspaceToken });
+  }>(`/api/documents/${encodeURIComponent(id)}`, { workspaceToken, signal });
 }
 
 export function saveDocumentApi(
@@ -128,8 +152,8 @@ export function saveDocumentApi(
   payload: {
     title: string;
     subtitle: string;
-    markup: ThinkerMarkupV1;
-    expectedRevision?: number;
+    markup: ThinkerMarkupV2;
+    expectedRevision: number;
   },
 ) {
   return requestJson<{ document: DocumentRecord; stats: DocumentStats }>(
@@ -179,7 +203,8 @@ export function runResearchApi(
     userFocus?: string;
     lang: 'zh' | 'en';
     title: string;
-    markup: ThinkerMarkupV1;
+    subtitle: string;
+    markup: ThinkerMarkupV2;
   },
 ) {
   return requestJson<{ entry: WorkbenchEntryRecord }>('/api/ai/research', {
@@ -200,7 +225,8 @@ export function runDeduceApi(
     userPrompt?: string;
     lang: 'zh' | 'en';
     title: string;
-    markup: ThinkerMarkupV1;
+    subtitle: string;
+    markup: ThinkerMarkupV2;
   },
 ) {
   return requestJson<{ entry: WorkbenchEntryRecord }>('/api/ai/deduce', {
@@ -222,7 +248,8 @@ export function runDialogueApi(
     history: Array<{ role: 'user' | 'assistant'; content: string }>;
     lang: 'zh' | 'en';
     title: string;
-    markup: ThinkerMarkupV1;
+    subtitle: string;
+    markup: ThinkerMarkupV2;
   },
 ) {
   return requestJson<{ entry: WorkbenchEntryRecord }>('/api/ai/dialogue', {
@@ -241,7 +268,8 @@ export function runAuditApi(
     model: string;
     lang: 'zh' | 'en';
     title: string;
-    markup: ThinkerMarkupV1;
+    subtitle: string;
+    markup: ThinkerMarkupV2;
   },
 ) {
   return requestJson<{ entry: WorkbenchEntryRecord; stats: DocumentStats }>('/api/ai/audit', {

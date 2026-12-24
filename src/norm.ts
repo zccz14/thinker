@@ -1,4 +1,5 @@
-import { fail } from './http';
+import { fail, HttpError, readBoundedText, redactSecrets } from './http';
+import { sanitizeHttpUrl } from './markup';
 
 export type SearchModel = 'deepseek-search' | 'openai-search';
 
@@ -48,6 +49,10 @@ export interface NormChatResponse {
 
 const KNOWN_SEARCH_MODELS = new Set<string>(['deepseek-search', 'openai-search']);
 const NON_CHAT_PREFIXES = ['whisper', 'tts-', 'dall-e', 'gpt-image', 'text-embedding', 'omni-moderation'];
+const MAX_NORM_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MODELS_TIMEOUT_MS = 15_000;
+const SEARCH_TIMEOUT_MS = 25_000;
+const RESPOND_TIMEOUT_MS = 90_000;
 
 function cleanBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, '');
@@ -124,29 +129,70 @@ export function extractResponsesOutputText(output: unknown): {
   return { text: chunks.join('\n'), hasReasoning };
 }
 
+function safeUpstreamErrorMessage(status: number): { code: string; message: string } {
+  switch (status) {
+    case 400:
+      return { code: 'norm_bad_request', message: 'Norm rejected the request parameters (HTTP 400).' };
+    case 401:
+      return { code: 'norm_unauthorized', message: 'Invalid or revoked Norm API key (HTTP 401).' };
+    case 402:
+      return { code: 'norm_insufficient_balance', message: 'Insufficient Norm account balance (HTTP 402).' };
+    case 403:
+      return { code: 'norm_forbidden', message: 'This Norm API key is not authorized for the requested model (HTTP 403).' };
+    case 404:
+      return { code: 'norm_model_not_found', message: 'Requested Norm model or endpoint was not found (HTTP 404).' };
+    case 429:
+      return { code: 'norm_rate_limited', message: 'Norm rate limit reached; retry shortly (HTTP 429).' };
+    case 504:
+      return { code: 'norm_timeout', message: 'Norm upstream timed out (HTTP 504).' };
+    default:
+      return {
+        code: `norm_http_${status}`,
+        message: `Norm upstream request failed (HTTP ${status}).`,
+      };
+  }
+}
+
 async function parseNormError(res: Response): Promise<{ code: string; message: string }> {
-  const text = await res.text().catch(() => '');
+  // Drain body safely up to 8 KiB so connections close cleanly, but never persist raw third-party payloads
+  const raw = await readBoundedText(res, 8192, () => {
+    throw new Error('error_body_truncated');
+  }).catch(() => '');
+  const fallback = safeUpstreamErrorMessage(res.status);
   try {
-    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     const errObj = asRecord(parsed.error) ?? parsed;
-    const code =
-      typeof errObj.code === 'string'
+    const rawCode =
+      typeof errObj.code === 'string' && /^[a-z0-9_.-]{2,64}$/i.test(errObj.code)
         ? errObj.code
-        : typeof parsed.error === 'string'
-          ? parsed.error
-          : `norm_http_${res.status}`;
-    const message =
-      typeof errObj.message === 'string'
-        ? errObj.message
-        : typeof parsed.message === 'string'
-          ? parsed.message
-          : text.slice(0, 300) || `Norm returned HTTP ${res.status}`;
-    return { code, message };
+        : fallback.code;
+    return { code: rawCode, message: redactSecrets(fallback.message) };
   } catch {
-    return {
-      code: `norm_http_${res.status}`,
-      message: text.slice(0, 300) || `Norm returned HTTP ${res.status}`,
-    };
+    return fallback;
+  }
+}
+
+async function fetchWithTimeout(
+  fetcher: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetcher(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    const isAbort =
+      (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) ||
+      controller.signal.aborted;
+    if (isAbort) {
+      fail(504, 'norm_timeout', `Norm request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    fail(502, 'norm_network_error', 'Failed to reach Norm upstream service');
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -212,18 +258,26 @@ export async function listNormModels(
   apiKey: string,
   fetcher: typeof fetch = fetch,
 ): Promise<NormModelsResult> {
-  const res = await fetcher(`${cleanBaseUrl(baseUrl)}/v1/models`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      Accept: 'application/json',
+  const res = await fetchWithTimeout(
+    fetcher,
+    `${cleanBaseUrl(baseUrl)}/v1/models`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
     },
-  });
+    MODELS_TIMEOUT_MS,
+  );
   if (!res.ok) {
     const err = await parseNormError(res);
     fail(res.status >= 400 && res.status < 500 ? res.status : 502, err.code, err.message);
   }
-  const json = (await res.json()) as { data?: NormModelEntry[] };
+  const rawText = await readBoundedText(res, MAX_NORM_RESPONSE_BYTES, () =>
+    fail(502, 'norm_response_too_large', 'Norm model catalog response exceeded size limit'),
+  );
+  const json = JSON.parse(rawText) as { data?: NormModelEntry[] };
   const rawIds = Array.isArray(json.data)
     ? json.data
         .map((m) => (typeof m?.id === 'string' ? m.id.trim() : ''))
@@ -252,39 +306,52 @@ export async function normWebSearch(
     fail(400, 'search_query_empty', 'Search query cannot be empty');
   }
 
-  const res = await fetcher(`${cleanBaseUrl(baseUrl)}/v1/web-search`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
+  const res = await fetchWithTimeout(
+    fetcher,
+    `${cleanBaseUrl(baseUrl)}/v1/web-search`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ model, query }),
     },
-    body: JSON.stringify({ model, query }),
-  });
+    SEARCH_TIMEOUT_MS,
+  );
 
   if (!res.ok) {
     const err = await parseNormError(res);
     fail(res.status >= 400 && res.status < 500 ? res.status : 502, err.code, err.message);
   }
 
-  const json = (await res.json()) as Record<string, unknown>;
+  const rawText = await readBoundedText(res, MAX_NORM_RESPONSE_BYTES, () =>
+    fail(502, 'norm_response_too_large', 'Norm web search response exceeded size limit'),
+  );
+  const json = JSON.parse(rawText) as Record<string, unknown>;
   const rawSources = Array.isArray(json.sources) ? json.sources : [];
-  const sources: NormSearchSource[] = rawSources
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-    .map((item) => ({
-      ...item,
-      url: typeof item.url === 'string' ? item.url.trim() : '',
-      title: typeof item.title === 'string' ? item.title.trim() : undefined,
+  const sources: NormSearchSource[] = [];
+
+  for (const item of rawSources) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const safeUrl = sanitizeHttpUrl(rec.url);
+    if (!safeUrl) continue;
+    sources.push({
+      ...rec,
+      url: safeUrl,
+      title: typeof rec.title === 'string' ? rec.title.trim() : undefined,
       snippet:
-        typeof item.snippet === 'string'
-          ? item.snippet.trim().slice(0, 360)
-          : typeof item.content === 'string'
-            ? item.content.trim().slice(0, 360)
-            : typeof item.summary === 'string'
-              ? item.summary.trim().slice(0, 360)
+        typeof rec.snippet === 'string'
+          ? rec.snippet.trim().slice(0, 600)
+          : typeof rec.content === 'string'
+            ? rec.content.trim().slice(0, 600)
+            : typeof rec.summary === 'string'
+              ? rec.summary.trim().slice(0, 600)
               : undefined,
-    }))
-    .filter((s) => s.url.startsWith('http://') || s.url.startsWith('https://'));
+    });
+  }
 
   return {
     model,
@@ -301,23 +368,44 @@ function finalizeResponsesPayload(
   requestedModel: string,
   costNanos: number,
   headers: Headers,
+  requireCompletedTerminal: boolean,
 ): NormChatResponse {
+  if (!payload && requireCompletedTerminal) {
+    fail(
+      502,
+      'norm_stream_truncated',
+      'Norm stream ended before a terminal response.completed event was received.',
+    );
+  }
+
+  const status = typeof payload?.status === 'string' ? payload.status.toLowerCase() : '';
+  if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
+    fail(502, 'norm_upstream_failed', `Norm response terminated with status "${status}".`);
+  }
+  if (status === 'incomplete') {
+    const incomplete = asRecord(payload?.incomplete_details);
+    const reason = typeof incomplete?.reason === 'string' ? incomplete.reason : 'incomplete';
+    if (reason === 'max_output_tokens' && (sawReasoningStream || !fallbackDeltaText.trim())) {
+      fail(
+        502,
+        'norm_reasoning_exhausted',
+        'Model spent its output budget on internal reasoning before completing the answer. Please retry or switch models.',
+      );
+    }
+    fail(502, 'norm_incomplete_response', `Norm response ended incomplete (${reason}).`);
+  }
+  if (requireCompletedTerminal && status && status !== 'completed') {
+    fail(502, 'norm_incomplete_response', `Norm response did not complete (status "${status}").`);
+  }
+
   const fromOutput = extractResponsesOutputText(payload?.output);
   const topOutputText =
     !fromOutput.text && typeof payload?.output_text === 'string' ? payload.output_text : '';
   const rawText = fromOutput.text || fallbackDeltaText || topOutputText;
   const content = stripReasoningMarkup(rawText);
 
-  const incomplete = asRecord(payload?.incomplete_details);
-  const finishReason =
-    typeof incomplete?.reason === 'string'
-      ? incomplete.reason
-      : typeof payload?.status === 'string'
-        ? payload.status
-        : undefined;
-
   if (!content) {
-    if (fromOutput.hasReasoning || sawReasoningStream || finishReason === 'max_output_tokens' || finishReason === 'incomplete') {
+    if (fromOutput.hasReasoning || sawReasoningStream) {
       fail(
         502,
         'norm_reasoning_exhausted',
@@ -337,33 +425,58 @@ function finalizeResponsesPayload(
     content,
     model,
     costNanos: resolvedCost,
-    ...(finishReason ? { finishReason } : {}),
+    ...(status ? { finishReason: status } : {}),
     usage: readResponsesUsage(payload),
   };
 }
 
+/**
+ * Parse an SSE stream according to the Server-Sent Events specification:
+ * split on blank lines, join multi-line `data:` fields per event, require a
+ * valid terminal completion event, and reject failed/incomplete/truncated streams.
+ */
 async function parseResponsesSse(
   res: Response,
   requestedModel: string,
 ): Promise<NormChatResponse> {
-  const rawBody = await res.text();
-  const lines = rawBody.split(/\r?\n/);
+  const rawBody = await readBoundedText(res, MAX_NORM_RESPONSE_BYTES, () =>
+    fail(502, 'norm_response_too_large', 'Norm SSE stream exceeded size limit'),
+  );
+
+  // Split by blank line (\r\n\r\n or \n\n) into discrete SSE event blocks
+  const eventBlocks = rawBody.split(/\r?\n\r?\n/);
 
   let deltaText = '';
   let sawReasoning = false;
   let costNanos = 0;
   let terminalResponse: Record<string, unknown> | null = null;
+  let sawTerminalEvent = false;
+  let malformedFrameCount = 0;
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) continue;
-    const data = trimmed.slice(5).trim();
+  for (const block of eventBlocks) {
+    if (!block.trim()) continue;
+    const dataLines: string[] = [];
+    let eventName = '';
+
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith(':')) continue;
+      if (rawLine.startsWith('event:')) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith('data:')) {
+        const val = rawLine.slice(5);
+        dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
+      }
+    }
+
+    if (dataLines.length === 0) continue;
+    const data = dataLines.join('\n').trim();
     if (!data || data === '[DONE]') continue;
 
     let frame: Record<string, unknown> | null = null;
     try {
       frame = asRecord(JSON.parse(data));
     } catch {
+      malformedFrameCount += 1;
       continue;
     }
     if (!frame) continue;
@@ -371,17 +484,17 @@ async function parseResponsesSse(
     const frameCost = readCostFromObject(frame);
     if (frameCost > costNanos) costNanos = frameCost;
 
-    const eventType = typeof frame.type === 'string' ? frame.type : '';
+    const eventType = typeof frame.type === 'string' ? frame.type : eventName;
 
     if (eventType === 'response.failed' || eventType === 'error') {
-      const respObj = asRecord(frame.response);
-      const errObj = asRecord(frame.error) ?? asRecord(respObj?.error) ?? frame;
-      const code = typeof errObj.code === 'string' ? errObj.code : 'norm_stream_error';
-      const msg =
-        typeof errObj.message === 'string'
-          ? errObj.message
-          : 'Norm Responses stream returned an error';
-      fail(502, code, msg);
+      fail(502, 'norm_stream_error', 'Norm Responses stream returned an upstream error');
+    }
+
+    if (eventType === 'response.incomplete') {
+      const respObj = asRecord(frame.response) ?? frame;
+      const incomplete = asRecord(respObj.incomplete_details);
+      const reason = typeof incomplete?.reason === 'string' ? incomplete.reason : 'incomplete';
+      fail(502, 'norm_incomplete_response', `Norm stream ended incomplete (${reason}).`);
     }
 
     if (
@@ -412,13 +525,18 @@ async function parseResponsesSse(
       continue;
     }
 
-    if (
-      eventType === 'response.completed' ||
-      eventType === 'response.incomplete' ||
-      eventType === 'response.done'
-    ) {
+    if (eventType === 'response.completed' || eventType === 'response.done') {
+      sawTerminalEvent = true;
       terminalResponse = asRecord(frame.response) ?? frame;
     }
+  }
+
+  if (!sawTerminalEvent) {
+    fail(
+      502,
+      malformedFrameCount > 0 ? 'norm_stream_corrupted' : 'norm_stream_truncated',
+      'Norm SSE stream ended before response.completed was received.',
+    );
   }
 
   return finalizeResponsesPayload(
@@ -428,17 +546,12 @@ async function parseResponsesSse(
     requestedModel,
     costNanos,
     res.headers,
+    true,
   );
 }
 
 /**
  * Call Norm via the native OpenAI Responses API (`POST /v1/responses`).
- *
- * Uses `stream: true` and `store: false` so every Norm upstream—including
- * zero-loss native `openai-responses` upstreams (`deepseek`, `openai-oauth`,
- * `github-copilot`, `openai-responses`) and cross-dialect bridged upstreams
- * (`anthropic`, `google-gemini`, `openai-chat`)—works uniformly with strict
- * separation between `reasoning` items and assistant `message` output.
  */
 export async function normRespond(
   baseUrl: string,
@@ -488,11 +601,16 @@ export async function normRespond(
     body.text = { format: { type: 'json_object' } };
   }
 
-  const res = await fetcher(`${cleanBaseUrl(baseUrl)}/v1/responses`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
+  const res = await fetchWithTimeout(
+    fetcher,
+    `${cleanBaseUrl(baseUrl)}/v1/responses`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    },
+    RESPOND_TIMEOUT_MS,
+  );
 
   if (!res.ok) {
     const err = await parseNormError(res);
@@ -504,8 +622,16 @@ export async function normRespond(
     return parseResponsesSse(res, options.model);
   }
 
-  const json = asRecord(await res.json());
-  return finalizeResponsesPayload(json, '', false, options.model, 0, res.headers);
+  const rawText = await readBoundedText(res, MAX_NORM_RESPONSE_BYTES, () =>
+    fail(502, 'norm_response_too_large', 'Norm JSON response exceeded size limit'),
+  );
+  let json: Record<string, unknown> | null = null;
+  try {
+    json = asRecord(JSON.parse(rawText));
+  } catch {
+    fail(502, 'norm_invalid_json', 'Norm returned malformed JSON response');
+  }
+  return finalizeResponsesPayload(json, '', false, options.model, 0, res.headers, true);
 }
 
 /** @deprecated Alias kept for internal readability; routes through `POST /v1/responses`. */

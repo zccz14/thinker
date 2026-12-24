@@ -18,6 +18,7 @@ import { formatCostUsd, formatShortTime } from '../lib/format';
 import { useI18n, type DictKey } from '../lib/i18n';
 import {
   BLOCK_KINDS,
+  hashBlockText,
   type BlockKind,
   type Citation,
   type DocumentStats,
@@ -74,7 +75,7 @@ export function WorkbenchDrawer({
   onRunDialogue: (
     message: string,
     history: Array<{ role: 'user' | 'assistant'; content: string }>,
-  ) => void;
+  ) => Promise<boolean>;
   onRunAudit: () => void;
   onAdoptSnippet: (
     text: string,
@@ -87,16 +88,56 @@ export function WorkbenchDrawer({
     workbenchKind: WorkbenchKind,
     targetKind: BlockKind,
   ) => void;
-  onSaveAsOpen: (text: string) => void;
+  onSaveAsOpen: (text: string, workbenchKind: WorkbenchKind) => void;
   onJumpToBlock: (blockId: string) => void;
 }) {
   const { lang, t } = useI18n();
-  const [researchFocus, setResearchFocus] = useState('');
-  const [deducePrompt, setDeducePrompt] = useState('');
-  const [dialogueInput, setDialogueInput] = useState('');
+  const [draftsByBlock, setDraftsByBlock] = useState<
+    Record<string, { researchFocus: string; deducePrompt: string; dialogueInput: string }>
+  >({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedBranchKeys, setSelectedBranchKeys] = useState<Record<string, boolean>>({});
   const [selectedEvidenceKeys, setSelectedEvidenceKeys] = useState<Record<string, boolean>>({});
+
+  const draftKey = anchoredBlock?.id ?? '__none__';
+  const currentDraft = draftsByBlock[draftKey] ?? {
+    researchFocus: '',
+    deducePrompt: '',
+    dialogueInput: '',
+  };
+  const researchFocus = currentDraft.researchFocus;
+  const deducePrompt = currentDraft.deducePrompt;
+  const dialogueInput = currentDraft.dialogueInput;
+
+  const setResearchFocus = (val: string) =>
+    setDraftsByBlock((prev) => ({
+      ...prev,
+      [draftKey]: {
+        ...(prev[draftKey] ?? { researchFocus: '', deducePrompt: '', dialogueInput: '' }),
+        researchFocus: val,
+      },
+    }));
+  const setDeducePrompt = (val: string) =>
+    setDraftsByBlock((prev) => ({
+      ...prev,
+      [draftKey]: {
+        ...(prev[draftKey] ?? { researchFocus: '', deducePrompt: '', dialogueInput: '' }),
+        deducePrompt: val,
+      },
+    }));
+  const setDialogueInput = (val: string) =>
+    setDraftsByBlock((prev) => ({
+      ...prev,
+      [draftKey]: {
+        ...(prev[draftKey] ?? { researchFocus: '', deducePrompt: '', dialogueInput: '' }),
+        dialogueInput: val,
+      },
+    }));
+
+  const currentBlockHash = useMemo(
+    () => (anchoredBlock ? hashBlockText(anchoredBlock.text) : ''),
+    [anchoredBlock],
+  );
 
   useEffect(() => {
     setSelectedBranchKeys({});
@@ -180,17 +221,26 @@ export function WorkbenchDrawer({
     }
   };
 
-  const handleSendDialogue = () => {
+  const handleSendDialogue = async () => {
     const trimmed = dialogueInput.trim();
     if (!trimmed || busyKind) return;
+    const targetKey = draftKey;
     const history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
     for (const item of dialogueEntries) {
       const p = item.payload as DialoguePayload;
       if (p?.userMessage) history.push({ role: 'user', content: p.userMessage });
       if (p?.reply) history.push({ role: 'assistant', content: p.reply });
     }
-    onRunDialogue(trimmed, history);
-    setDialogueInput('');
+    const ok = await onRunDialogue(trimmed, history);
+    if (ok) {
+      setDraftsByBlock((prev) => ({
+        ...prev,
+        [targetKey]: {
+          ...(prev[targetKey] ?? { researchFocus: '', deducePrompt: '', dialogueInput: '' }),
+          dialogueInput: '',
+        },
+      }));
+    }
   };
 
   const toggleBranchKey = (key: string) =>
@@ -367,8 +417,17 @@ export function WorkbenchDrawer({
             ) : (
               deductionEntries.map((entry) => {
                 const p = entry.payload as DeductionPayload;
+                const isStale = Boolean(
+                  entry.blockTextHash && currentBlockHash && entry.blockTextHash !== currentBlockHash,
+                );
                 return (
                   <div key={entry.id} className="space-y-3">
+                    {isStale && (
+                      <div className="flex items-start gap-1.5 rounded-md border border-amber-300/70 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span>{t('staleEntryNotice')}</span>
+                      </div>
+                    )}
                     <div className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-1.5">
                       <div className="flex items-center justify-between text-[10px] text-[var(--muted-foreground)]">
                         <span className="font-semibold uppercase tracking-wider">
@@ -440,7 +499,7 @@ export function WorkbenchDrawer({
                             <span className="text-[var(--muted-foreground)] leading-relaxed">{v}</span>
                             <button
                               type="button"
-                              onClick={() => onSaveAsOpen(v)}
+                              onClick={() => onSaveAsOpen(v, 'deduction')}
                               className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--accent)] cursor-pointer"
                             >
                               <CircleDashed className="h-3 w-3" />
@@ -497,19 +556,35 @@ export function WorkbenchDrawer({
             ) : (
               researchEntries.map((entry) => {
                 const p = entry.payload as ResearchPayload;
+                const isOffline = Boolean(p.offlineAnalysis || (p.rawSourcesCount ?? 0) === 0);
+                const isStale = Boolean(
+                  entry.blockTextHash && currentBlockHash && entry.blockTextHash !== currentBlockHash,
+                );
                 return (
                   <div
                     key={entry.id}
                     className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5"
                   >
+                    {isStale && (
+                      <div className="flex items-start gap-1.5 rounded-md border border-amber-300/70 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span>{t('staleEntryNotice')}</span>
+                      </div>
+                    )}
                     <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[var(--muted-foreground)]">
                       <div className="flex items-center gap-1.5">
-                        <Badge variant="secondary">
-                          {t(`confidence_${p.confidence || 'medium'}` as DictKey)}
-                        </Badge>
-                        <span>
-                          {p.rawSourcesCount ?? 0} {t('sourcesVerified')}
-                        </span>
+                        {isOffline ? (
+                          <Badge variant="outline">{t('offlineAnalysisBadge')}</Badge>
+                        ) : (
+                          <>
+                            <Badge variant="secondary">
+                              {t(`confidence_${p.confidence || 'medium'}` as DictKey)}
+                            </Badge>
+                            <span>
+                              {p.rawSourcesCount ?? 0} {t('sourcesVerified')}
+                            </span>
+                          </>
+                        )}
                       </div>
                       <span className="font-mono text-[10px]">
                         {entry.model} · {formatCostUsd(entry.costNanos)} ·{' '}
@@ -517,10 +592,12 @@ export function WorkbenchDrawer({
                       </span>
                     </div>
 
-                    {p.searchWarning && (
+                    {(p.searchWarning || isOffline) && (
                       <div className="flex items-start gap-2 rounded-md border border-amber-300/70 bg-amber-50/70 p-2.5 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        <span className="leading-relaxed">{p.searchWarning}</span>
+                        <span className="leading-relaxed">
+                          {p.searchWarning || t('offlineAnalysisNotice')}
+                        </span>
                       </div>
                     )}
 
@@ -602,7 +679,7 @@ export function WorkbenchDrawer({
                               <span className="leading-relaxed text-[var(--muted-foreground)]">{q}</span>
                               <button
                                 type="button"
-                                onClick={() => onSaveAsOpen(q)}
+                                onClick={() => onSaveAsOpen(q, 'research')}
                                 title={t('saveAsOpen')}
                                 className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--accent)] cursor-pointer"
                               >
@@ -615,7 +692,7 @@ export function WorkbenchDrawer({
                       </div>
                     )}
 
-                    {p.candidateSnippet && (
+                    {!isOffline && p.candidateSnippet && (
                       <div className="space-y-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--muted)]/40 p-3">
                         <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
                           {t('overallSummarySnippet')}
@@ -695,7 +772,7 @@ export function WorkbenchDrawer({
                             </div>
                             <button
                               type="button"
-                              onClick={() => onSaveAsOpen(p.sharpQuestion)}
+                              onClick={() => onSaveAsOpen(p.sharpQuestion, 'dialogue')}
                               title={t('saveAsOpen')}
                               className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--accent)] cursor-pointer"
                             >
@@ -732,9 +809,10 @@ export function WorkbenchDrawer({
                 value={dialogueInput}
                 onChange={(e) => setDialogueInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                     e.preventDefault();
-                    handleSendDialogue();
+                    void handleSendDialogue();
                   }
                 }}
                 placeholder={t('dialoguePlaceholder')}

@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { hashBlockText as backendHashBlockText } from '../src/http';
+import { hashBlockText as frontendHashBlockText } from '../web/src/lib/markup';
 import {
   computeDocumentStats,
   exportCleanMarkdown,
   extractStyleEdits,
   isMeaningfulStyleEdit,
   parseMarkup,
+  sanitizeHttpUrl,
   upgradeStoredMarkup,
   type ThinkerMarkupV2,
 } from '../src/markup';
@@ -110,4 +113,73 @@ describe('Thinker Markup v2 (Proof Primitives)', () => {
     expect(md).not.toContain('human_edited_ai');
     expect(md).not.toContain('thinker-markup');
   });
+
+  it('sanitizes non-http URLs, formats multi-citations with spaces [1] [2], and stops branch evidence at sibling boundaries', () => {
+    expect(sanitizeHttpUrl('javascript:alert(1)')).toBeNull();
+    expect(sanitizeHttpUrl('data:text/html,hi')).toBeNull();
+    expect(sanitizeHttpUrl('https://example.org/data')).toBe('https://example.org/data');
+
+    expect(backendHashBlockText('Hello   world')).toBe(frontendHashBlockText('Hello world'));
+
+    // Unsafe URLs fail closed with 400 in parseMarkup
+    expect(() =>
+      parseMarkup({
+        schema: 'thinker-markup/v2',
+        blocks: [
+          {
+            id: 'ev_bad',
+            kind: 'evidence',
+            depth: 1,
+            text: 'Malicious source.',
+            origin: 'ai_adopted',
+            aiSource: {
+              originalText: 'Malicious source.',
+              workbenchKind: 'research',
+              adoptedAt: '2026-12-24T00:00:00Z',
+              sources: [{ title: 'Bad', url: 'javascript:alert(1)' }],
+            },
+            updatedAt: '',
+          },
+        ],
+      }),
+    ).toThrow(/http/i);
+
+    const parsed = parseMarkup({
+      schema: 'thinker-markup/v2',
+      blocks: [
+        { id: 'h1', kind: 'hypothesis', depth: 0, text: 'First claim without evidence.', origin: 'human', updatedAt: '' },
+        { id: 'h2', kind: 'hypothesis', depth: 0, text: 'Second claim with evidence.', origin: 'human', updatedAt: '' },
+        {
+          id: 'ev2',
+          kind: 'evidence',
+          depth: 1,
+          text: 'Evidence belongs strictly to h2, not h1.',
+          origin: 'ai_adopted',
+          aiSource: {
+            originalText: 'Evidence belongs strictly to h2, not h1.',
+            workbenchKind: 'research',
+            adoptedAt: '2026-12-24T00:00:00Z',
+            sources: [
+              { title: 'S1', url: 'https://example.org/1' },
+              { title: 'S2', url: 'https://example.org/2' },
+            ],
+          },
+          updatedAt: '',
+        },
+      ],
+    });
+
+    expect(parsed.blocks[2].aiSource?.sources?.map((s) => s.url)).toEqual([
+      'https://example.org/1',
+      'https://example.org/2',
+    ]);
+
+    const stats = computeDocumentStats(parsed);
+    expect(stats.unsupportedHypothesisIds).toEqual(['h1']);
+
+    const md = exportCleanMarkdown('Multi Cite', '', parsed);
+    expect(md).toContain('[1] [2]');
+    expect(md).not.toContain('[1][2]');
+  });
+
 });

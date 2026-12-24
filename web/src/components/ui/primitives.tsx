@@ -288,10 +288,14 @@ export function Dialog({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
   }, [open, onClose]);
 
   if (!open) return null;
@@ -303,6 +307,8 @@ export function Dialog({
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className={cn(
           'flex max-h-[88vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card)] shadow-2xl',
           maxWidth,
