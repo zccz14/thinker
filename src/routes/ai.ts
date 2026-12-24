@@ -89,7 +89,7 @@ async function parseStructuredOrRepair(options: {
           model: options.model,
           messages: buildJsonRepairMessages(options.rawContent, options.schemaHint, options.lang),
           temperature: 0.1,
-          maxTokens: 1800,
+          maxTokens: 2200,
           jsonMode: true,
           sessionId: `${options.sessionId}:repair`,
         },
@@ -265,7 +265,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
         model,
         messages: synthMessages,
         temperature: 0.25,
-        maxTokens: 3200,
+        maxTokens: 3800,
         jsonMode: true,
         sessionId: `${documentId}:${blockId}`,
       },
@@ -279,7 +279,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       model,
       rawContent: synthRes.content,
       schemaHint:
-        '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
+        '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"adoptText":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
       lang,
       sessionId: `${documentId}:${blockId}`,
       fetcher,
@@ -387,7 +387,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
         model,
         messages,
         temperature: 0.4,
-        maxTokens: 3600,
+        maxTokens: 3800,
         jsonMode: true,
         sessionId: `${documentId}:${blockId}`,
       },
@@ -400,7 +400,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       model,
       rawContent: res.content,
       schemaHint:
-        '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
+        '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "axis": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
       lang,
       sessionId: `${documentId}:${blockId}`,
       fetcher,
@@ -411,26 +411,38 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     const rawBranches = Array.isArray(parsed.branches) ? parsed.branches : [];
     const branches = rawBranches
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-      .slice(0, 4)
-      .map((b, idx) => ({
-        id: typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `br_${idx + 1}`,
-        title: clampText(
-          typeof b.title === 'string' && b.title.trim() ? b.title : `Branch ${idx + 1}`,
-          80,
-        ),
-        hypothesis: clampText(typeof b.hypothesis === 'string' ? b.hypothesis : '', 200),
-        reasoningChain: cleanStringList(b.reasoningChain, 4, 140),
-        assumptions: cleanStringList(b.assumptions, 3, 120),
-        blindSpot: clampText(typeof b.blindSpot === 'string' ? b.blindSpot : '', 180),
-        falsificationTest: clampText(
-          typeof b.falsificationTest === 'string' ? b.falsificationTest : '',
-          180,
-        ),
-        candidateSnippet: clampText(
-          typeof b.candidateSnippet === 'string' ? b.candidateSnippet : '',
-          280,
-        ),
-      }));
+      .slice(0, 5)
+      .map((b, idx) => {
+        const hypothesis = clampText(typeof b.hypothesis === 'string' ? b.hypothesis : '', 220);
+        const rawSnippet =
+          typeof b.candidateSnippet === 'string' && b.candidateSnippet.trim()
+            ? b.candidateSnippet
+            : hypothesis;
+        return {
+          id: typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `br_${idx + 1}`,
+          axis: clampText(
+            typeof b.axis === 'string' && b.axis.trim()
+              ? b.axis
+              : lang === 'zh'
+                ? `维度 ${String.fromCharCode(65 + idx)}`
+                : `Axis ${String.fromCharCode(65 + idx)}`,
+            40,
+          ),
+          title: clampText(
+            typeof b.title === 'string' && b.title.trim() ? b.title : `Branch ${idx + 1}`,
+            80,
+          ),
+          hypothesis,
+          reasoningChain: cleanStringList(b.reasoningChain, 4, 140),
+          assumptions: cleanStringList(b.assumptions, 3, 120),
+          blindSpot: clampText(typeof b.blindSpot === 'string' ? b.blindSpot : '', 180),
+          falsificationTest: clampText(
+            typeof b.falsificationTest === 'string' ? b.falsificationTest : '',
+            180,
+          ),
+          candidateSnippet: clampText(rawSnippet, 280),
+        };
+      });
 
     const payload: DeductionPayload = {
       coreTension: clampText(typeof parsed.coreTension === 'string' ? parsed.coreTension : '', 220),

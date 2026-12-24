@@ -14,9 +14,13 @@ import {
 } from '../src/prompts';
 
 describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discipline', () => {
-  it('filters out hallucinated citation URLs not present in Norm search results', () => {
+  it('filters out hallucinated citation URLs, preserves raw sourceExcerpt, and synthesizes adoptText', () => {
     const realSources = [
-      { url: 'https://example.org/study-2026', title: 'Empirical Study 2026', snippet: 'Key metric 42%' },
+      {
+        url: 'https://example.org/study-2026',
+        title: 'Empirical Study 2026',
+        snippet: 'Full empirical excerpt: 42% of reviewed teams reported faster proof synthesis.',
+      },
     ];
     const llmCards = [
       {
@@ -40,10 +44,34 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
     const verified = verifyEvidenceCards(llmCards, realSources);
     expect(verified).toHaveLength(1);
     expect(verified[0].sourceUrl).toBe('https://example.org/study-2026');
+    expect(verified[0].sourceExcerpt).toContain('42% of reviewed teams');
+    expect(verified[0].adoptText).toContain('Grounded result');
+    expect(verified[0].adoptText).toContain('42%');
+  });
+
+  it('keeps up to 6 verified evidence cards with explicit adoptText for multi-select picking', () => {
+    const sources = Array.from({ length: 7 }, (_, i) => ({
+      url: `https://example.org/src-${i + 1}`,
+      title: `Source ${i + 1}`,
+      snippet: `Excerpt ${i + 1}`,
+    }));
+    const rawCards = sources.map((s, i) => ({
+      verdict: i % 2 === 0 ? 'supports' : 'nuances',
+      headline: `Finding ${i + 1}`,
+      dataPoint: `Metric ${i + 1}`,
+      analysis: `Analysis ${i + 1}`,
+      adoptText: `Direct evidence statement ${i + 1}.`,
+      sourceTitle: s.title,
+      sourceUrl: s.url,
+    }));
+
+    const verified = verifyEvidenceCards(rawCards, sources);
+    expect(verified).toHaveLength(6);
+    expect(verified[0].adoptText).toBe('Direct evidence statement 1.');
+    expect(verified[5].sourceExcerpt).toBe('Excerpt 6');
   });
 
   it('auto-detects Chinese vs English from article content independent of UI locale', () => {
-    // Chinese prose containing English product names, even with UI set to 'en'
     expect(
       detectContentLanguage({
         targetText: 'Notion / 飞书云文档主要要解决的是云文档协作，托管的问题，而不是深度思考的论证工具。',
@@ -51,7 +79,6 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
       }),
     ).toBe('zh');
 
-    // English prose containing a Chinese proper noun, even with UI set to 'zh'
     expect(
       detectContentLanguage({
         targetText: 'Thinker (沉思者) isolates AI reasoning from the main proof canvas.',
@@ -59,7 +86,6 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
       }),
     ).toBe('en');
 
-    // Neutral numeric target falls back to document blocks language
     expect(
       detectContentLanguage({
         targetText: '2026?',
@@ -70,34 +96,36 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
     ).toBe('zh');
   });
 
-  it('uses native Chinese prompts for zh articles and English prompts for en articles', () => {
+  it('uses native Chinese and English prompts with orthogonal axes for Question nodes', () => {
     const zhMsgs = buildDeductionMessages({
       title: '测试证明',
-      block: { id: 'b1', kind: 'hypothesis', depth: 0, text: '假设 A 成立', origin: 'human', updatedAt: '' },
+      block: { id: 'b1', kind: 'question', depth: 0, text: '为什么团队协作文档不适合深度论证？', origin: 'human', updatedAt: '' },
       markup: {
         schema: 'thinker-markup/v2',
-        blocks: [{ id: 'b1', kind: 'hypothesis', depth: 0, text: '假设 A 成立', origin: 'human', updatedAt: '' }],
+        blocks: [{ id: 'b1', kind: 'question', depth: 0, text: '为什么团队协作文档不适合深度论证？', origin: 'human', updatedAt: '' }],
       },
       userPrompt: '',
       styleSamples: [],
       lang: 'zh',
     });
     expect(zhMsgs[0].content).toContain(PLAIN_LANGUAGE_DISCIPLINE_ZH);
-    expect(zhMsgs[0].content).toContain('简体中文');
+    expect(zhMsgs[0].content).toContain('正交猜想生成器');
+    expect(zhMsgs[0].content).toContain('"axis": string');
 
     const enMsgs = buildDeductionMessages({
       title: 'Test Proof',
-      block: { id: 'b1', kind: 'hypothesis', depth: 0, text: 'Claim A holds', origin: 'human', updatedAt: '' },
+      block: { id: 'b1', kind: 'question', depth: 0, text: 'Why do chat tools fragment reasoning?', origin: 'human', updatedAt: '' },
       markup: {
         schema: 'thinker-markup/v2',
-        blocks: [{ id: 'b1', kind: 'hypothesis', depth: 0, text: 'Claim A holds', origin: 'human', updatedAt: '' }],
+        blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Why do chat tools fragment reasoning?', origin: 'human', updatedAt: '' }],
       },
       userPrompt: '',
       styleSamples: [],
       lang: 'en',
     });
     expect(enMsgs[0].content).toContain(PLAIN_LANGUAGE_DISCIPLINE);
-    expect(enMsgs[0].content).toContain('FORBID ornate rhetoric');
+    expect(enMsgs[0].content).toContain('orthogonal candidate Hypotheses');
+    expect(enMsgs[0].content).toContain('"axis": string');
 
     const researchZh = buildResearchSynthesisMessages({
       title: '云文档与思考工具',
@@ -112,6 +140,7 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
       lang: 'zh',
     });
     expect(researchZh[0].content).toContain('verdictSummary 严格控制在 1–2 句短话');
+    expect(researchZh[0].content).toContain('"adoptText":string');
   });
 
   it('injects AI->Human rewrite pairs into style calibration prompt', () => {

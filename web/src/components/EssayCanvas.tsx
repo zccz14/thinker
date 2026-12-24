@@ -1,12 +1,16 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   BookOpen,
   CircleDashed,
   Compass,
   Equal,
   ExternalLink,
   FileCheck2,
+  GitBranch,
   GitFork,
+  Globe,
   HelpCircle,
   IndentDecrease,
   IndentIncrease,
@@ -121,7 +125,8 @@ export function EssayCanvas({
   subtitle,
   blocks,
   focusedBlockId,
-  highlightedBlockId,
+  highlightedBlockIds,
+  scrollTargetBlockId,
   workbenchCountByBlock,
   onChangeTitle,
   onChangeSubtitle,
@@ -129,6 +134,7 @@ export function EssayCanvas({
   onUpdateBlockText,
   onUpdateBlockKind,
   onUpdateBlockDepth,
+  onMoveBlock,
   onInsertBlockBelow,
   onDeleteBlock,
   onSummonWorkbench,
@@ -137,7 +143,8 @@ export function EssayCanvas({
   subtitle: string;
   blocks: ThinkerBlock[];
   focusedBlockId: string | null;
-  highlightedBlockId: string | null;
+  highlightedBlockIds: Set<string>;
+  scrollTargetBlockId: string | null;
   workbenchCountByBlock: Map<string, number>;
   onChangeTitle: (val: string) => void;
   onChangeSubtitle: (val: string) => void;
@@ -145,9 +152,14 @@ export function EssayCanvas({
   onUpdateBlockText: (blockId: string, text: string) => void;
   onUpdateBlockKind: (blockId: string, kind: BlockKind) => void;
   onUpdateBlockDepth: (blockId: string, depth: BlockDepth) => void;
+  onMoveBlock: (blockId: string, direction: 'up' | 'down') => void;
   onInsertBlockBelow: (afterBlockId: string, kind?: BlockKind, depth?: BlockDepth) => string;
   onDeleteBlock: (blockId: string) => void;
-  onSummonWorkbench: (blockId: string) => void;
+  onSummonWorkbench: (
+    blockId: string,
+    preferredTab?: 'deduction' | 'research',
+    autoRunIfEmpty?: boolean,
+  ) => void;
 }) {
   const { t } = useI18n();
   const blockRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
@@ -167,10 +179,10 @@ export function EssayCanvas({
   }, [pendingFocusId, blocks]);
 
   useEffect(() => {
-    if (!highlightedBlockId) return;
-    const row = rowRefs.current.get(highlightedBlockId);
+    if (!scrollTargetBlockId) return;
+    const row = rowRefs.current.get(scrollTargetBlockId);
     if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [highlightedBlockId]);
+  }, [scrollTargetBlockId]);
 
   const kindOptions = BLOCK_KINDS.map((k) => ({
     value: k,
@@ -178,7 +190,6 @@ export function EssayCanvas({
   }));
 
   function handleSmartTextChange(block: ThinkerBlock, nextVal: string) {
-    // Plain proof-node prefix triggers
     const triggers: Array<[string[], BlockKind]> = [
       [['? ', '？ '], 'question'],
       [['! ', '！ '], 'hypothesis'],
@@ -222,11 +233,7 @@ export function EssayCanvas({
           : block.kind === 'hypothesis'
             ? 'explanation'
             : 'explanation';
-      const nextDepth: BlockDepth =
-        block.kind === 'question' || block.kind === 'hypothesis'
-          ? block.depth
-          : block.depth;
-      const newId = onInsertBlockBelow(block.id, nextKind, nextDepth);
+      const newId = onInsertBlockBelow(block.id, nextKind, block.depth);
       setPendingFocusId(newId);
       return;
     }
@@ -313,8 +320,13 @@ export function EssayCanvas({
       <div className="space-y-3">
         {blocks.map((block, index) => {
           const isFocused = focusedBlockId === block.id;
-          const isHighlighted = highlightedBlockId === block.id;
+          const isHighlighted = highlightedBlockIds.has(block.id);
           const wbCount = workbenchCountByBlock.get(block.id) ?? 0;
+          const isQuestionLike = block.kind === 'question' || block.kind === 'open';
+          const isVerifiable =
+            block.kind === 'hypothesis' ||
+            block.kind === 'breakdown' ||
+            block.kind === 'explanation';
 
           const provenanceRail =
             block.origin === 'ai_adopted'
@@ -342,7 +354,7 @@ export function EssayCanvas({
                 isHighlighted && 'animate-block-highlight',
               )}
             >
-              {/* Logical Component Tag + Visible Provenance + Quiet Controls */}
+              {/* Logical Component Tag + Visible Provenance + Node-Aware Quiet Controls */}
               <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span
@@ -355,7 +367,6 @@ export function EssayCanvas({
                     {t(`kind_${block.kind}` as DictKey)}
                   </span>
 
-                  {/* Always subtly visible human/AI boundary */}
                   {block.origin === 'ai_adopted' && (
                     <button
                       type="button"
@@ -408,7 +419,54 @@ export function EssayCanvas({
                     isFocused ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
                   )}
                 >
-                  <div className="w-[82px]" onClick={(e) => e.stopPropagation()}>
+                  {/* Node-Aware Primary Proof Action */}
+                  {isQuestionLike && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onFocusBlock(block.id);
+                        onSummonWorkbench(block.id, 'deduction', true);
+                      }}
+                      title={`${t('runDeduce')} (⌘⇧D)`}
+                      className="mr-0.5 inline-flex h-6 items-center gap-1 rounded border border-[var(--border)] bg-[var(--background)] px-2 text-[11px] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] cursor-pointer"
+                    >
+                      <GitBranch className="h-3 w-3" />
+                      <span>{t('generateHypotheses')}</span>
+                    </button>
+                  )}
+                  {isVerifiable && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onFocusBlock(block.id);
+                        onSummonWorkbench(block.id, 'research', true);
+                      }}
+                      title={`${t('runResearch')} (⌘⇧R)`}
+                      className="mr-0.5 inline-flex h-6 items-center gap-1 rounded border border-[var(--border)] bg-[var(--background)] px-2 text-[11px] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] cursor-pointer"
+                    >
+                      <Globe className="h-3 w-3" />
+                      <span>{t('verifyEvidence')}</span>
+                    </button>
+                  )}
+                  {!isQuestionLike && !isVerifiable && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onFocusBlock(block.id);
+                        onSummonWorkbench(block.id);
+                      }}
+                      title={`${t('openWorkbench')} (⌘K)`}
+                      className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
+                    >
+                      <Compass className="h-3 w-3" />
+                      <span className="hidden font-mono text-[10px] sm:inline">⌘K</span>
+                    </button>
+                  )}
+
+                  <div className="w-[78px]" onClick={(e) => e.stopPropagation()}>
                     <Select
                       value={block.kind}
                       onValueChange={(val) => onUpdateBlockKind(block.id, val as BlockKind)}
@@ -416,6 +474,30 @@ export function EssayCanvas({
                       className="[&_button]:h-6 [&_button]:px-2 [&_button]:text-[11px] [&_button]:border-transparent hover:[&_button]:border-[var(--border)]"
                     />
                   </div>
+                  <button
+                    type="button"
+                    disabled={index === 0}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onMoveBlock(block.id, 'up');
+                    }}
+                    title={t('moveUp')}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-30 cursor-pointer"
+                  >
+                    <ArrowUp className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={index === blocks.length - 1}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onMoveBlock(block.id, 'down');
+                    }}
+                    title={t('moveDown')}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-30 cursor-pointer"
+                  >
+                    <ArrowDown className="h-3 w-3" />
+                  </button>
                   <button
                     type="button"
                     disabled={block.depth === 0}
@@ -439,19 +521,6 @@ export function EssayCanvas({
                     className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-30 cursor-pointer"
                   >
                     <IndentIncrease className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onFocusBlock(block.id);
-                      onSummonWorkbench(block.id);
-                    }}
-                    title={`${t('openWorkbench')} (⌘K)`}
-                    className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
-                  >
-                    <Compass className="h-3 w-3" />
-                    <span className="hidden font-mono text-[10px] sm:inline">⌘K</span>
                   </button>
                   <button
                     type="button"

@@ -494,6 +494,8 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
     expect(researchJson.entry.payload.evidenceCards[0].sourceUrl).toBe(
       'https://primary-data.example.org/report',
     );
+    expect((researchJson.entry.payload.evidenceCards[0] as { adoptText?: string }).adoptText).toContain('68%');
+    expect((researchJson.entry.payload.evidenceCards[0] as { sourceExcerpt?: string }).sourceExcerpt).toContain('Empirical finding: 68%');
     expect(researchJson.entry.payload.verdictSummary).toBe('Supported by primary data.');
     expect(researchJson.entry.costNanos).toBe(2_450_000);
 
@@ -516,6 +518,11 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
       env,
     );
     expect(deduceRes.status).toBe(200);
+    const deduceJson = (await deduceRes.json()) as {
+      entry: { payload: { branches: Array<{ axis: string; candidateSnippet: string }> } };
+    };
+    expect(deduceJson.entry.payload.branches[0].axis).toBe('Axis A');
+    expect(deduceJson.entry.payload.branches[0].candidateSnippet).toContain('side workbench');
     expect(
       seenResponseBodies.some((b) =>
         String(b.instructions ?? '').includes('Keep AI strictly outside the prose canvas.'),
