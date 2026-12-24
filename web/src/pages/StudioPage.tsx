@@ -36,9 +36,10 @@ import {
   createHumanBlock,
   createStarterEssay,
   updateBlockTextWithProvenance,
+  type BlockDepth,
   type BlockKind,
   type Citation,
-  type ThinkerMarkupV1,
+  type ThinkerMarkupV2,
   type WorkbenchKind,
 } from '../lib/markup';
 import { loadLocalConfig, saveLocalConfig, type ThinkerLocalConfig } from '../lib/workspace';
@@ -65,9 +66,9 @@ export function StudioPage({
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [subtitle, setSubtitle] = useState('');
-  const [markup, setMarkup] = useState<ThinkerMarkupV1>({
-    schema: 'thinker-markup/v1',
-    blocks: [createHumanBlock('paragraph', '')],
+  const [markup, setMarkup] = useState<ThinkerMarkupV2>({
+    schema: 'thinker-markup/v2',
+    blocks: [createHumanBlock('question', '', 0)],
   });
   const [revision, setRevision] = useState<number>(1);
   const [dirty, setDirty] = useState(false);
@@ -106,7 +107,6 @@ export function StudioPage({
     enabled: Boolean(activeDocId),
   });
 
-  // Bootstrap first essay automatically if workspace is empty
   useEffect(() => {
     if (!docsQuery.data || bootstrappedRef.current) return;
     const items = docsQuery.data.items;
@@ -124,7 +124,6 @@ export function StudioPage({
         setActiveDocId(res.document.id);
       })
       .catch(() => {
-        // Fallback to local starter state if offline
         setTitle(starter.title);
         setSubtitle(starter.subtitle);
         setMarkup(starter.markup);
@@ -132,7 +131,6 @@ export function StudioPage({
       });
   }, [docsQuery.data, config.workspaceToken, lang, queryClient]);
 
-  // Hydrate active document into editor state
   useEffect(() => {
     if (!docQuery.data) return;
     const { document: doc, workbench } = docQuery.data;
@@ -141,7 +139,7 @@ export function StudioPage({
     setMarkup(
       doc.markup.blocks.length > 0
         ? doc.markup
-        : { schema: 'thinker-markup/v1', blocks: [createHumanBlock('paragraph', '')] },
+        : { schema: 'thinker-markup/v2', blocks: [createHumanBlock('question', '', 0)] },
     );
     setRevision(doc.revision);
     setWorkbenchEntries(workbench);
@@ -176,7 +174,6 @@ export function StudioPage({
       return res.document.id;
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        // Retry once without expectedRevision if stale
         const res = await saveDocumentApi(config.workspaceToken, activeDocId, {
           title: title.trim() || t('untitledEssay'),
           subtitle,
@@ -192,7 +189,6 @@ export function StudioPage({
     }
   }, [activeDocId, config.workspaceToken, markup, queryClient, revision, subtitle, t, title]);
 
-  // Debounced auto-save when dirty
   useEffect(() => {
     if (!dirty || !activeDocId) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -329,7 +325,6 @@ export function StudioPage({
     }
   }, [activeDocId, config, dirty, flushSave, lang, markup, requireNormReady, t, title]);
 
-  // Global keyboard shortcuts (Soul #2: explicit invocation only, zero interruption)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -364,7 +359,6 @@ export function StudioPage({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [workbenchOpen, workbenchTab]);
 
-  // Block mutations
   const handleUpdateBlockText = (blockId: string, nextText: string) => {
     setMarkup((prev) => ({
       ...prev,
@@ -385,8 +379,22 @@ export function StudioPage({
     setDirty(true);
   };
 
-  const handleInsertBlockBelow = (afterBlockId: string, kind: BlockKind = 'paragraph'): string => {
-    const fresh = createHumanBlock(kind, '');
+  const handleUpdateBlockDepth = (blockId: string, depth: BlockDepth) => {
+    setMarkup((prev) => ({
+      ...prev,
+      blocks: prev.blocks.map((b) =>
+        b.id === blockId ? { ...b, depth, updatedAt: new Date().toISOString() } : b,
+      ),
+    }));
+    setDirty(true);
+  };
+
+  const handleInsertBlockBelow = (
+    afterBlockId: string,
+    kind: BlockKind = 'explanation',
+    depth: BlockDepth = 0,
+  ): string => {
+    const fresh = createHumanBlock(kind, '', depth);
     setMarkup((prev) => {
       const idx = prev.blocks.findIndex((b) => b.id === afterBlockId);
       const nextBlocks = [...prev.blocks];
@@ -408,10 +416,16 @@ export function StudioPage({
 
   const handleAdoptSnippet = (
     text: string,
-    kind: WorkbenchKind,
+    workbenchKind: WorkbenchKind,
+    targetKind: BlockKind,
     sources?: Citation[],
   ) => {
-    const adopted = createAdoptedAiBlock(text, kind, sources);
+    const parentDepth = anchoredBlock?.depth ?? 0;
+    const targetDepth: BlockDepth =
+      targetKind === 'evidence' || targetKind === 'breakdown' || targetKind === 'explanation'
+        ? (Math.min(parentDepth + 1, 2) as BlockDepth)
+        : parentDepth;
+    const adopted = createAdoptedAiBlock(text, workbenchKind, targetKind, targetDepth, sources);
     setMarkup((prev) => {
       const idx = focusedBlockId ? prev.blocks.findIndex((b) => b.id === focusedBlockId) : -1;
       const nextBlocks = [...prev.blocks];
@@ -425,6 +439,21 @@ export function StudioPage({
     toast.success(t('adoptedToast'));
   };
 
+  const handleSaveAsOpen = (text: string) => {
+    const openNode = createHumanBlock('open', text.trim(), anchoredBlock?.depth ?? 0);
+    setMarkup((prev) => {
+      const idx = focusedBlockId ? prev.blocks.findIndex((b) => b.id === focusedBlockId) : -1;
+      const nextBlocks = [...prev.blocks];
+      nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, openNode);
+      return { ...prev, blocks: nextBlocks };
+    });
+    setFocusedBlockId(openNode.id);
+    setHighlightedBlockId(openNode.id);
+    setTimeout(() => setHighlightedBlockId((c) => (c === openNode.id ? null : c)), 1800);
+    setDirty(true);
+    toast.success(t('savedAsOpenToast'));
+  };
+
   const handleJumpToBlock = (blockId: string) => {
     if (!markup.blocks.some((b) => b.id === blockId)) return;
     setFocusedBlockId(blockId);
@@ -433,9 +462,12 @@ export function StudioPage({
   };
 
   const handleNewEssay = async () => {
-    const fresh: ThinkerMarkupV1 = {
-      schema: 'thinker-markup/v1',
-      blocks: [createHumanBlock('hypothesis', ''), createHumanBlock('paragraph', '')],
+    const fresh: ThinkerMarkupV2 = {
+      schema: 'thinker-markup/v2',
+      blocks: [
+        createHumanBlock('question', '', 0),
+        createHumanBlock('hypothesis', '', 0),
+      ],
     };
     try {
       const res = await createDocumentApi(config.workspaceToken, {
@@ -631,7 +663,7 @@ export function StudioPage({
         </div>
       </header>
 
-      {/* Main Split: Quiet Essay Canvas + On-Demand Isolated Workbench */}
+      {/* Main Split: Quiet Proof Canvas + On-Demand Isolated Workbench */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <main className="flex-1 overflow-y-auto">
           <EssayCanvas
@@ -652,6 +684,7 @@ export function StudioPage({
             onFocusBlock={setFocusedBlockId}
             onUpdateBlockText={handleUpdateBlockText}
             onUpdateBlockKind={handleUpdateBlockKind}
+            onUpdateBlockDepth={handleUpdateBlockDepth}
             onInsertBlockBelow={handleInsertBlockBelow}
             onDeleteBlock={handleDeleteBlock}
             onSummonWorkbench={(blockId) => {
@@ -677,17 +710,20 @@ export function StudioPage({
           onRunDialogue={handleRunDialogue}
           onRunAudit={handleRunAudit}
           onAdoptSnippet={handleAdoptSnippet}
+          onSaveAsOpen={handleSaveAsOpen}
           onJumpToBlock={handleJumpToBlock}
         />
       </div>
 
-      {/* Quiet Provenance & Metrics Footer */}
+      {/* Quiet Proof Metrics & Provenance Footer */}
       <footer className="flex h-8 shrink-0 items-center justify-between border-t border-[var(--border)] bg-[var(--background)] px-4 text-[11px] text-[var(--muted-foreground)]">
         <div className="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
           <span className="font-mono">
-            {stats.totalChars} {t('charsCount')} · {stats.totalBlocks} {t('blocksCount')}
+            {stats.countsByKind.question} {t('kind_question')} · {stats.countsByKind.hypothesis}{' '}
+            {t('kind_hypothesis')} · {stats.countsByKind.evidence} {t('kind_evidence')} ·{' '}
+            {stats.countsByKind.open} {t('kind_open')}
           </span>
-          <span className="hidden items-center gap-2 sm:inline-flex">
+          <span className="hidden items-center gap-2 md:inline-flex">
             <span className="inline-flex items-center gap-1">
               <span className="h-2 w-2 rounded-full bg-[var(--foreground)]" />
               {t('provenanceBarHuman')} {stats.humanPct}%
@@ -767,6 +803,7 @@ export function StudioPage({
               ['⌘ / Ctrl + Shift + D', t('shortcutDeduce')],
               ['⌘ / Ctrl + Shift + S', t('shortcutAudit')],
               ['⌘ / Ctrl + E', t('shortcutExport')],
+              ['Tab / Shift + Tab', t('shortcutIndent')],
               ['Esc', t('shortcutEsc')],
             ].map(([keys, label]) => (
               <div key={keys} className="flex items-center justify-between gap-2">

@@ -1,27 +1,28 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   BookOpen,
+  CircleDashed,
   Compass,
+  Equal,
+  ExternalLink,
+  FileCheck2,
+  GitFork,
   HelpCircle,
+  IndentDecrease,
+  IndentIncrease,
   Lightbulb,
   Plus,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import { useI18n, type DictKey } from '../lib/i18n';
-import type { BlockKind, ThinkerBlock } from '../lib/markup';
+import {
+  BLOCK_KINDS,
+  type BlockDepth,
+  type BlockKind,
+  type ThinkerBlock,
+} from '../lib/markup';
 import { Button, Dialog, Select, cn } from './ui/primitives';
-
-const BLOCK_KINDS: BlockKind[] = [
-  'paragraph',
-  'hypothesis',
-  'question',
-  'h2',
-  'h3',
-  'quote',
-  'list_item',
-  'h1',
-];
 
 function AutoResizeTextarea({
   value,
@@ -46,7 +47,7 @@ function AutoResizeTextarea({
     const el = localRef.current;
     if (!el) return;
     el.style.height = '0px';
-    el.style.height = `${Math.max(el.scrollHeight, 28)}px`;
+    el.style.height = `${Math.max(el.scrollHeight, 26)}px`;
   };
 
   useLayoutEffect(() => {
@@ -55,7 +56,7 @@ function AutoResizeTextarea({
 
   useEffect(() => {
     const el = localRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
+    if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => resize());
     ro.observe(el);
     return () => ro.disconnect();
@@ -81,6 +82,40 @@ function AutoResizeTextarea({
   );
 }
 
+function kindIcon(kind: BlockKind) {
+  switch (kind) {
+    case 'question':
+      return <HelpCircle className="h-3 w-3" />;
+    case 'hypothesis':
+      return <Lightbulb className="h-3 w-3" />;
+    case 'breakdown':
+      return <GitFork className="h-3 w-3" />;
+    case 'explanation':
+      return <Equal className="h-3 w-3" />;
+    case 'evidence':
+      return <FileCheck2 className="h-3 w-3" />;
+    case 'open':
+      return <CircleDashed className="h-3 w-3" />;
+  }
+}
+
+function kindBadgeStyle(kind: BlockKind): string {
+  switch (kind) {
+    case 'question':
+      return 'bg-[var(--primary)] text-[var(--primary-foreground)] border-transparent';
+    case 'hypothesis':
+      return 'bg-[var(--secondary)] text-[var(--foreground)] border-[var(--border)] font-semibold';
+    case 'breakdown':
+      return 'bg-transparent text-[var(--foreground)] border-[var(--border)]';
+    case 'explanation':
+      return 'bg-transparent text-[var(--muted-foreground)] border-transparent';
+    case 'evidence':
+      return 'bg-[var(--secondary)]/80 text-[var(--foreground)] border-[var(--border)]';
+    case 'open':
+      return 'bg-transparent text-[var(--foreground)] border-dashed border-zinc-400 dark:border-zinc-500';
+  }
+}
+
 export function EssayCanvas({
   title,
   subtitle,
@@ -93,6 +128,7 @@ export function EssayCanvas({
   onFocusBlock,
   onUpdateBlockText,
   onUpdateBlockKind,
+  onUpdateBlockDepth,
   onInsertBlockBelow,
   onDeleteBlock,
   onSummonWorkbench,
@@ -108,7 +144,8 @@ export function EssayCanvas({
   onFocusBlock: (blockId: string) => void;
   onUpdateBlockText: (blockId: string, text: string) => void;
   onUpdateBlockKind: (blockId: string, kind: BlockKind) => void;
-  onInsertBlockBelow: (afterBlockId: string, kind?: BlockKind) => string;
+  onUpdateBlockDepth: (blockId: string, depth: BlockDepth) => void;
+  onInsertBlockBelow: (afterBlockId: string, kind?: BlockKind, depth?: BlockDepth) => string;
   onDeleteBlock: (blockId: string) => void;
   onSummonWorkbench: (blockId: string) => void;
 }) {
@@ -132,9 +169,7 @@ export function EssayCanvas({
   useEffect(() => {
     if (!highlightedBlockId) return;
     const row = rowRefs.current.get(highlightedBlockId);
-    if (row) {
-      row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
+    if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [highlightedBlockId]);
 
   const kindOptions = BLOCK_KINDS.map((k) => ({
@@ -143,42 +178,22 @@ export function EssayCanvas({
   }));
 
   function handleSmartTextChange(block: ThinkerBlock, nextVal: string) {
-    // Markdown-like quick prefix shortcuts at start of an empty/fresh block
-    if (block.kind === 'paragraph') {
-      if (nextVal.startsWith('# ')) {
-        onUpdateBlockKind(block.id, 'h1');
-        onUpdateBlockText(block.id, nextVal.slice(2));
-        return;
-      }
-      if (nextVal.startsWith('## ')) {
-        onUpdateBlockKind(block.id, 'h2');
-        onUpdateBlockText(block.id, nextVal.slice(3));
-        return;
-      }
-      if (nextVal.startsWith('### ')) {
-        onUpdateBlockKind(block.id, 'h3');
-        onUpdateBlockText(block.id, nextVal.slice(4));
-        return;
-      }
-      if (nextVal.startsWith('> ')) {
-        onUpdateBlockKind(block.id, 'quote');
-        onUpdateBlockText(block.id, nextVal.slice(2));
-        return;
-      }
-      if (nextVal.startsWith('- ')) {
-        onUpdateBlockKind(block.id, 'list_item');
-        onUpdateBlockText(block.id, nextVal.slice(2));
-        return;
-      }
-      if (nextVal.startsWith('? ') || nextVal.startsWith('？ ')) {
-        onUpdateBlockKind(block.id, 'question');
-        onUpdateBlockText(block.id, nextVal.slice(2));
-        return;
-      }
-      if (nextVal.startsWith('! ') || nextVal.startsWith('！ ')) {
-        onUpdateBlockKind(block.id, 'hypothesis');
-        onUpdateBlockText(block.id, nextVal.slice(2));
-        return;
+    // Plain proof-node prefix triggers
+    const triggers: Array<[string[], BlockKind]> = [
+      [['? ', '？ '], 'question'],
+      [['! ', '！ '], 'hypothesis'],
+      [['/ '], 'breakdown'],
+      [['= '], 'explanation'],
+      [['@ '], 'evidence'],
+      [['~ '], 'open'],
+    ];
+    for (const [prefixes, targetKind] of triggers) {
+      for (const prefix of prefixes) {
+        if (nextVal.startsWith(prefix)) {
+          onUpdateBlockKind(block.id, targetKind);
+          onUpdateBlockText(block.id, nextVal.slice(prefix.length));
+          return;
+        }
       }
     }
     onUpdateBlockText(block.id, nextVal);
@@ -189,18 +204,37 @@ export function EssayCanvas({
     block: ThinkerBlock,
     index: number,
   ) {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      if (e.shiftKey) {
+        if (block.depth > 0) onUpdateBlockDepth(block.id, (block.depth - 1) as BlockDepth);
+      } else {
+        if (block.depth < 2) onUpdateBlockDepth(block.id, (block.depth + 1) as BlockDepth);
+      }
+      return;
+    }
+
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      const nextKind: BlockKind = block.kind === 'list_item' ? 'list_item' : 'paragraph';
-      const newId = onInsertBlockBelow(block.id, nextKind);
+      const nextKind: BlockKind =
+        block.kind === 'question'
+          ? 'hypothesis'
+          : block.kind === 'hypothesis'
+            ? 'explanation'
+            : 'explanation';
+      const nextDepth: BlockDepth =
+        block.kind === 'question' || block.kind === 'hypothesis'
+          ? block.depth
+          : block.depth;
+      const newId = onInsertBlockBelow(block.id, nextKind, nextDepth);
       setPendingFocusId(newId);
       return;
     }
 
     if (e.key === 'Backspace' && block.text === '' && blocks.length > 1) {
       e.preventDefault();
-      if (block.kind !== 'paragraph') {
-        onUpdateBlockKind(block.id, 'paragraph');
+      if (block.depth > 0) {
+        onUpdateBlockDepth(block.id, (block.depth - 1) as BlockDepth);
         return;
       }
       const prev = blocks[index - 1];
@@ -238,61 +272,60 @@ export function EssayCanvas({
 
   function blockTypography(kind: BlockKind): string {
     switch (kind) {
-      case 'h1':
-        return 'text-2xl font-bold tracking-tight leading-snug pt-3 pb-1';
-      case 'h2':
-        return 'text-xl font-semibold tracking-tight leading-snug pt-4 pb-0.5';
-      case 'h3':
-        return 'text-base font-semibold leading-snug pt-2';
-      case 'hypothesis':
-        return 'text-[16px] font-medium leading-[1.8] tracking-[-0.005em]';
       case 'question':
-        return 'text-[16px] italic leading-[1.8] text-[var(--foreground)]/90';
-      case 'quote':
-        return 'text-[15.5px] leading-[1.8] text-[var(--muted-foreground)] pl-3 border-l-2 border-[var(--border)]';
-      case 'list_item':
-        return 'text-[16px] leading-[1.8]';
-      case 'paragraph':
+        return 'text-[17px] font-semibold leading-[1.7] tracking-[-0.01em]';
+      case 'hypothesis':
+        return 'text-[16px] font-medium leading-[1.75]';
+      case 'breakdown':
+        return 'text-[15.5px] font-medium leading-[1.75] text-[var(--foreground)]/95';
+      case 'evidence':
+        return 'text-[15px] leading-[1.75] text-[var(--foreground)]/90';
+      case 'open':
+        return 'text-[15.5px] leading-[1.75] text-[var(--muted-foreground)]';
+      case 'explanation':
       default:
-        return 'text-[16.5px] leading-[1.85]';
+        return 'text-[15.5px] leading-[1.8]';
     }
   }
 
+  const depthMargin = (depth: BlockDepth) =>
+    depth === 2 ? 'ml-8 sm:ml-12' : depth === 1 ? 'ml-4 sm:ml-6' : 'ml-0';
+
   return (
-    <div className="mx-auto w-full max-w-[740px] px-5 pb-32 pt-10 sm:px-10 sm:pt-14">
-      {/* Essay Title & Subtitle */}
-      <div className="mb-9 space-y-2.5">
+    <div className="mx-auto w-full max-w-[760px] px-5 pb-32 pt-9 sm:px-10 sm:pt-12">
+      {/* Proof Topic & Boundary */}
+      <div className="mb-8 space-y-2 border-b border-[var(--border)] pb-6">
         <AutoResizeTextarea
           value={title}
           onChange={onChangeTitle}
           placeholder={t('titlePlaceholder')}
-          className="font-serif-editorial text-3xl font-bold leading-tight tracking-tight sm:text-[34px]"
+          className="text-2xl font-bold leading-snug tracking-tight sm:text-[28px]"
         />
         <AutoResizeTextarea
           value={subtitle}
           onChange={onChangeSubtitle}
           placeholder={t('subtitlePlaceholder')}
-          className="text-sm leading-relaxed text-[var(--muted-foreground)] sm:text-[15px]"
+          className="text-sm leading-relaxed text-[var(--muted-foreground)]"
         />
       </div>
 
-      {/* Continuous Single-Column Structured Markup Blocks */}
+      {/* Proof Steps Chain */}
       <div className="space-y-3">
         {blocks.map((block, index) => {
           const isFocused = focusedBlockId === block.id;
           const isHighlighted = highlightedBlockId === block.id;
           const wbCount = workbenchCountByBlock.get(block.id) ?? 0;
 
-          // Subtle, always-visible provenance rail (Soul #4):
-          // - human: completely clean ink on paper
-          // - ai_adopted: crisp dashed monochrome rail reminding author it's undigested AI
-          // - human_edited_ai: faint solid muted hairline indicating rewritten & feeding style profile
           const provenanceRail =
             block.origin === 'ai_adopted'
-              ? 'border-l-2 border-dashed border-zinc-500 dark:border-zinc-400 pl-4 bg-zinc-500/[0.04]'
+              ? 'border-l-2 border-dashed border-zinc-500 dark:border-zinc-400 pl-3.5 bg-zinc-500/[0.04]'
               : block.origin === 'human_edited_ai'
-                ? 'border-l-2 border-zinc-300 dark:border-zinc-700 pl-4'
-                : 'pl-[18px]';
+                ? 'border-l-2 border-zinc-300 dark:border-zinc-700 pl-3.5'
+                : block.kind === 'open'
+                  ? 'rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 px-3.5 py-2.5'
+                  : block.depth > 0
+                    ? 'border-l border-[var(--border)] pl-3.5'
+                    : 'pl-1';
 
           return (
             <div
@@ -304,27 +337,25 @@ export function EssayCanvas({
               onClick={() => onFocusBlock(block.id)}
               className={cn(
                 'group relative rounded-r-md py-1.5 transition-colors',
+                depthMargin(block.depth),
                 provenanceRail,
                 isHighlighted && 'animate-block-highlight',
               )}
             >
-              {/* Quiet inline metadata row for special block kinds & provenance */}
+              {/* Logical Component Tag + Visible Provenance + Quiet Controls */}
               <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  {block.kind === 'hypothesis' && (
-                    <span className="inline-flex items-center gap-1 rounded bg-[var(--secondary)] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider text-[var(--foreground)]">
-                      <Lightbulb className="h-2.5 w-2.5" />
-                      {t('kind_hypothesis')}
-                    </span>
-                  )}
-                  {block.kind === 'question' && (
-                    <span className="inline-flex items-center gap-1 rounded bg-[var(--secondary)] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider text-[var(--foreground)]">
-                      <HelpCircle className="h-2.5 w-2.5" />
-                      {t('kind_question')}
-                    </span>
-                  )}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] leading-none',
+                      kindBadgeStyle(block.kind),
+                    )}
+                  >
+                    {kindIcon(block.kind)}
+                    {t(`kind_${block.kind}` as DictKey)}
+                  </span>
 
-                  {/* Always subtly visible human/AI boundary marker */}
+                  {/* Always subtly visible human/AI boundary */}
                   {block.origin === 'ai_adopted' && (
                     <button
                       type="button"
@@ -347,14 +378,13 @@ export function EssayCanvas({
                         setInspectBlock(block);
                       }}
                       title={t('inspectProvenance')}
-                      className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted-foreground)]/90 transition-colors hover:border-[var(--foreground)] hover:text-[var(--foreground)] cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted-foreground)] transition-colors hover:border-[var(--foreground)] hover:text-[var(--foreground)] cursor-pointer"
                     >
                       <BookOpen className="h-2.5 w-2.5" />
                       {t('origin_human_edited_ai')}
                     </button>
                   )}
 
-                  {/* Existing workbench findings badge (passive, zero nagging) */}
                   {wbCount > 0 && (
                     <button
                       type="button"
@@ -363,7 +393,7 @@ export function EssayCanvas({
                         onFocusBlock(block.id);
                         onSummonWorkbench(block.id);
                       }}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
                     >
                       <Compass className="h-2.5 w-2.5" />
                       {wbCount}
@@ -371,14 +401,14 @@ export function EssayCanvas({
                   )}
                 </div>
 
-                {/* Explicit controls visible ONLY on active focus or deliberate hover */}
+                {/* Controls visible only on focus or deliberate hover */}
                 <div
                   className={cn(
-                    'flex items-center gap-1 transition-opacity',
+                    'flex items-center gap-0.5 transition-opacity',
                     isFocused ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
                   )}
                 >
-                  <div className="w-[86px]" onClick={(e) => e.stopPropagation()}>
+                  <div className="w-[82px]" onClick={(e) => e.stopPropagation()}>
                     <Select
                       value={block.kind}
                       onValueChange={(val) => onUpdateBlockKind(block.id, val as BlockKind)}
@@ -388,13 +418,37 @@ export function EssayCanvas({
                   </div>
                   <button
                     type="button"
+                    disabled={block.depth === 0}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (block.depth > 0) onUpdateBlockDepth(block.id, (block.depth - 1) as BlockDepth);
+                    }}
+                    title={t('indentLess')}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-30 cursor-pointer"
+                  >
+                    <IndentDecrease className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={block.depth === 2}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (block.depth < 2) onUpdateBlockDepth(block.id, (block.depth + 1) as BlockDepth);
+                    }}
+                    title={t('indentMore')}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] disabled:opacity-30 cursor-pointer"
+                  >
+                    <IndentIncrease className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={(e) => {
                       e.stopPropagation();
                       onFocusBlock(block.id);
                       onSummonWorkbench(block.id);
                     }}
                     title={`${t('openWorkbench')} (⌘K)`}
-                    className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
+                    className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
                   >
                     <Compass className="h-3 w-3" />
                     <span className="hidden font-mono text-[10px] sm:inline">⌘K</span>
@@ -403,11 +457,11 @@ export function EssayCanvas({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      const newId = onInsertBlockBelow(block.id, 'paragraph');
+                      const newId = onInsertBlockBelow(block.id, 'explanation', block.depth);
                       setPendingFocusId(newId);
                     }}
                     title={t('addBlockBelow')}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
                   >
                     <Plus className="h-3 w-3" />
                   </button>
@@ -419,7 +473,7 @@ export function EssayCanvas({
                         onDeleteBlock(block.id);
                       }}
                       title={t('deleteBlock')}
-                      className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--destructive)] cursor-pointer"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--destructive)] cursor-pointer"
                     >
                       <Trash2 className="h-3 w-3" />
                     </button>
@@ -427,46 +481,64 @@ export function EssayCanvas({
                 </div>
               </div>
 
-              {/* Block Text Input */}
-              <div className="flex items-start gap-2">
-                {block.kind === 'list_item' && (
-                  <span className="mt-2.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--foreground)]/70" />
-                )}
-                <AutoResizeTextarea
-                  textareaRef={(el) => {
-                    if (el) blockRefs.current.set(block.id, el);
-                    else blockRefs.current.delete(block.id);
-                  }}
-                  value={block.text}
-                  onChange={(val) => handleSmartTextChange(block, val)}
-                  onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
-                  onFocus={() => onFocusBlock(block.id)}
-                  placeholder={index === 0 ? t('blockPlaceholder') : ''}
-                  className={blockTypography(block.kind)}
-                />
-              </div>
+              {/* Plain Logical Statement Input */}
+              <AutoResizeTextarea
+                textareaRef={(el) => {
+                  if (el) blockRefs.current.set(block.id, el);
+                  else blockRefs.current.delete(block.id);
+                }}
+                value={block.text}
+                onChange={(val) => handleSmartTextChange(block, val)}
+                onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
+                onFocus={() => onFocusBlock(block.id)}
+                placeholder={index === 0 ? t('blockPlaceholder') : ''}
+                className={blockTypography(block.kind)}
+              />
+
+              {/* Grounded Citations attached to Evidence nodes */}
+              {block.aiSource?.sources && block.aiSource.sources.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {block.aiSource.sources.map((src, i) => (
+                    <a
+                      key={i}
+                      href={src.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      className="inline-flex max-w-[260px] items-center gap-1 rounded border border-[var(--border)] bg-[var(--background)] px-2 py-0.5 text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                    >
+                      <span className="truncate">{src.title || src.url}</span>
+                      <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                    </a>
+                  ))}
+                </div>
+              )}
             </div>
           );
         })}
       </div>
 
-      {/* Quiet bottom append affordance */}
-      <div className="mt-6 pl-4">
-        <Button
-          variant="ghost"
-          size="sm"
-          className="text-xs text-[var(--muted-foreground)]"
-          onClick={() => {
-            const last = blocks[blocks.length - 1];
-            if (last) {
-              const newId = onInsertBlockBelow(last.id, 'paragraph');
+      {/* Quick Insert Bar for all 6 Logical Primitives */}
+      <div className="mt-8 flex flex-wrap items-center gap-1.5 border-t border-[var(--border)] pt-4">
+        {BLOCK_KINDS.map((kind) => (
+          <Button
+            key={kind}
+            variant="outline"
+            size="xs"
+            className="text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+            onClick={() => {
+              const last = blocks[blocks.length - 1];
+              if (!last) return;
+              const defaultDepth: BlockDepth =
+                kind === 'question' || kind === 'hypothesis' || kind === 'open' ? 0 : last.depth;
+              const newId = onInsertBlockBelow(last.id, kind, defaultDepth);
               setPendingFocusId(newId);
-            }
-          }}
-        >
-          <Plus className="h-3.5 w-3.5" />
-          {t('addBlockBelow')}
-        </Button>
+            }}
+          >
+            {kindIcon(kind)}
+            <span>+ {t(`kind_${kind}` as DictKey)}</span>
+          </Button>
+        ))}
       </div>
 
       {/* Provenance & Rewrite Comparison Modal */}
