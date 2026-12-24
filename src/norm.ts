@@ -38,6 +38,7 @@ export interface NormChatResponse {
   content: string;
   model: string;
   costNanos: number;
+  finishReason?: string;
   usage: {
     promptTokens: number;
     completionTokens: number;
@@ -50,6 +51,37 @@ const NON_CHAT_PREFIXES = ['whisper', 'tts-', 'dall-e', 'gpt-image', 'text-embed
 
 function cleanBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, '');
+}
+
+/**
+ * Strip inline reasoning / thinking tags (e.g. `<think>...</think>`) emitted by
+ * reasoning models such as DeepSeek V4 Flash / R1, including unclosed trailing
+ * tags when an upstream response was truncated.
+ */
+export function stripReasoningMarkup(raw: string): string {
+  let text = raw.replace(/<(think|thinking|thought|reasoning)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+  text = text.replace(/<(think|thinking|thought|reasoning)\b[^>]*>[\s\S]*$/gi, '');
+  return text.trim();
+}
+
+function extractMessageContent(rawContent: unknown): string {
+  if (typeof rawContent === 'string') return rawContent;
+  if (Array.isArray(rawContent)) {
+    return rawContent
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (!part || typeof part !== 'object') return '';
+        const p = part as Record<string, unknown>;
+        const partType = typeof p.type === 'string' ? p.type.toLowerCase() : '';
+        if (partType === 'thinking' || partType === 'thought' || partType === 'reasoning') {
+          return '';
+        }
+        return typeof p.text === 'string' ? p.text : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
 }
 
 async function parseNormError(res: Response): Promise<{ code: string; message: string }> {
@@ -170,11 +202,11 @@ export async function normWebSearch(
       title: typeof item.title === 'string' ? item.title.trim() : undefined,
       snippet:
         typeof item.snippet === 'string'
-          ? item.snippet.trim()
+          ? item.snippet.trim().slice(0, 360)
           : typeof item.content === 'string'
-            ? item.content.trim().slice(0, 600)
+            ? item.content.trim().slice(0, 360)
             : typeof item.summary === 'string'
-              ? item.summary.trim().slice(0, 600)
+              ? item.summary.trim().slice(0, 360)
               : undefined,
     }))
     .filter((s) => s.url.startsWith('http://') || s.url.startsWith('https://'));
@@ -233,8 +265,23 @@ export async function normChatComplete(
   const choices = Array.isArray(json.choices) ? json.choices : [];
   const first = choices[0] as Record<string, unknown> | undefined;
   const msg = first?.message as Record<string, unknown> | undefined;
-  const content = typeof msg?.content === 'string' ? msg.content : '';
-  if (!content.trim()) {
+  const finishReason = typeof first?.finish_reason === 'string' ? first.finish_reason : undefined;
+  const rawContent = extractMessageContent(msg?.content);
+  const content = stripReasoningMarkup(rawContent);
+  const hasReasoningOnly =
+    !content &&
+    (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim().length > 0 ||
+      typeof msg?.reasoning === 'string' && msg.reasoning.trim().length > 0 ||
+      rawContent.trim().length > 0);
+
+  if (!content) {
+    if (hasReasoningOnly || finishReason === 'length') {
+      fail(
+        502,
+        'norm_reasoning_exhausted',
+        'Model spent its output budget on internal reasoning before producing a final answer. Please retry or switch models.',
+      );
+    }
     fail(502, 'norm_empty_response', 'Norm returned an empty completion');
   }
 
@@ -252,6 +299,7 @@ export async function normChatComplete(
     content,
     model: typeof json.model === 'string' ? json.model : options.model,
     costNanos: readCostNanos(json, res.headers),
+    ...(finishReason ? { finishReason } : {}),
     usage: { promptTokens, completionTokens, totalTokens },
   };
 }

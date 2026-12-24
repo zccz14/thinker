@@ -160,6 +160,10 @@ export const ZH = {
   soulSummary2: '语言价值观：抛弃华丽辞藻堆砌，用最朴素、克制、简洁的语言产出思考。',
   soulSummary3: '心流零打扰 + 推演隔离：不自动改写正文，调研与推演在侧栏完成，未解问题可诚实留作「开放」组件。',
   soulSummary4: '人机边界轻度可见：记录人写 / AI 采纳 / 人改 AI，从手工改写中持续拟合你的真实风格。',
+  expandText: '展开全文',
+  collapseText: '收起',
+  showDetails: '展开推演细节',
+  hideDetails: '收起推演细节',
   close: '关闭',
   cancel: '取消',
 } as const;
@@ -319,6 +323,10 @@ export const EN: Record<DictKey, string> = {
   soulSummary2: 'Plain language value: reject ornate rhetoric and AI filler; reason in the simplest exact words.',
   soulSummary3: 'Zero interruption & isolation: AI never alters the canvas; unresolved gaps stay explicitly Open.',
   soulSummary4: 'Visible provenance & calibration: subtle human/AI rails; learns your plain voice from rewrites.',
+  expandText: 'Show more',
+  collapseText: 'Show less',
+  showDetails: 'Show reasoning details',
+  hideDetails: 'Hide reasoning details',
   close: 'Close',
   cancel: 'Cancel',
 };

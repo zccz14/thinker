@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   Check,
+  ChevronDown,
+  ChevronUp,
   CircleDashed,
   Copy,
   ExternalLink,
@@ -93,6 +95,41 @@ interface StructureAuditPayload {
   nextActions: string[];
 }
 
+function CollapsibleText({
+  text,
+  className,
+  threshold = 220,
+  expandLabel,
+  collapseLabel,
+}: {
+  text: string;
+  className?: string;
+  threshold?: number;
+  expandLabel: string;
+  collapseLabel: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const cjkCount = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const visualLength = text.length + cjkCount;
+  const needsClamp = visualLength > threshold || text.split('\n').length > 4;
+  if (!needsClamp) {
+    return <p className={className}>{text}</p>;
+  }
+  return (
+    <div className="space-y-1">
+      <p className={cn(className, !expanded && 'line-clamp-4')}>{text}</p>
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
+      >
+        {expanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+        {expanded ? collapseLabel : expandLabel}
+      </button>
+    </div>
+  );
+}
+
 export function WorkbenchDrawer({
   open,
   activeTab,
@@ -141,6 +178,7 @@ export function WorkbenchDrawer({
   const [deducePrompt, setDeducePrompt] = useState('');
   const [dialogueInput, setDialogueInput] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [expandedBranches, setExpandedBranches] = useState<Record<string, boolean>>({});
 
   const blockEntries = useMemo(() => {
     if (!anchoredBlock) return [];
@@ -351,7 +389,12 @@ export function WorkbenchDrawer({
                       </div>
                     )}
 
-                    <p className="text-xs font-medium leading-relaxed">{p.verdictSummary}</p>
+                    <CollapsibleText
+                      text={p.verdictSummary}
+                      className="text-xs font-medium leading-relaxed whitespace-pre-wrap"
+                      expandLabel={t('expandText')}
+                      collapseLabel={t('collapseText')}
+                    />
 
                     {p.queries && p.queries.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1">
@@ -530,7 +573,12 @@ export function WorkbenchDrawer({
                           {entry.model} · {formatCostUsd(entry.costNanos)}
                         </span>
                       </div>
-                      <p className="text-xs font-medium leading-relaxed">{p.coreTension}</p>
+                      <CollapsibleText
+                        text={p.coreTension}
+                        className="text-xs font-medium leading-relaxed whitespace-pre-wrap"
+                        expandLabel={t('expandText')}
+                        collapseLabel={t('collapseText')}
+                      />
                       {p.framingNote && (
                         <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
                           {p.framingNote}
@@ -551,47 +599,77 @@ export function WorkbenchDrawer({
                         </div>
                         <p className="leading-relaxed">{br.hypothesis}</p>
 
-                        {br.reasoningChain?.length > 0 && (
-                          <div className="space-y-1">
-                            <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
-                              {t('reasoningChain')}
+                        {(br.reasoningChain?.length > 0 ||
+                          br.assumptions?.length > 0 ||
+                          br.blindSpot ||
+                          br.falsificationTest) && (() => {
+                          const key = `${entry.id}_${br.id || idx}`;
+                          const detailsOpen = Boolean(expandedBranches[key]);
+                          return (
+                            <div className="space-y-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedBranches((prev) => ({ ...prev, [key]: !prev[key] }))
+                                }
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
+                              >
+                                {detailsOpen ? (
+                                  <ChevronUp className="h-3 w-3" />
+                                ) : (
+                                  <ChevronDown className="h-3 w-3" />
+                                )}
+                                {detailsOpen ? t('hideDetails') : t('showDetails')}
+                              </button>
+                              {detailsOpen && (
+                                <div className="space-y-2 pt-0.5">
+                                  {br.reasoningChain?.length > 0 && (
+                                    <div className="space-y-1">
+                                      <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
+                                        {t('reasoningChain')}
+                                      </div>
+                                      <ol className="list-decimal space-y-0.5 pl-4 text-[var(--muted-foreground)] leading-relaxed">
+                                        {br.reasoningChain.map((step, i) => (
+                                          <li key={i}>{step}</li>
+                                        ))}
+                                      </ol>
+                                    </div>
+                                  )}
+                                  {br.assumptions?.length > 0 && (
+                                    <div className="space-y-1">
+                                      <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
+                                        {t('assumptions')}
+                                      </div>
+                                      <ul className="list-disc space-y-0.5 pl-4 text-[var(--muted-foreground)]">
+                                        {br.assumptions.map((a, i) => (
+                                          <li key={i}>{a}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                  {br.blindSpot && (
+                                    <div className="rounded bg-[var(--secondary)]/70 px-2.5 py-1.5 leading-relaxed">
+                                      <span className="font-medium">{t('blindSpot')}: </span>
+                                      <span className="text-[var(--muted-foreground)]">
+                                        {br.blindSpot}
+                                      </span>
+                                    </div>
+                                  )}
+                                  {br.falsificationTest && (
+                                    <div className="rounded border border-[var(--border)] px-2.5 py-1.5 leading-relaxed">
+                                      <span className="font-medium">
+                                        {t('falsificationTest')}:{' '}
+                                      </span>
+                                      <span className="text-[var(--muted-foreground)]">
+                                        {br.falsificationTest}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
-                            <ol className="list-decimal space-y-0.5 pl-4 text-[var(--muted-foreground)] leading-relaxed">
-                              {br.reasoningChain.map((step, i) => (
-                                <li key={i}>{step}</li>
-                              ))}
-                            </ol>
-                          </div>
-                        )}
-
-                        {br.assumptions?.length > 0 && (
-                          <div className="space-y-1">
-                            <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
-                              {t('assumptions')}
-                            </div>
-                            <ul className="list-disc space-y-0.5 pl-4 text-[var(--muted-foreground)]">
-                              {br.assumptions.map((a, i) => (
-                                <li key={i}>{a}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-
-                        {br.blindSpot && (
-                          <div className="rounded bg-[var(--secondary)]/70 px-2.5 py-1.5 leading-relaxed">
-                            <span className="font-medium">{t('blindSpot')}: </span>
-                            <span className="text-[var(--muted-foreground)]">{br.blindSpot}</span>
-                          </div>
-                        )}
-
-                        {br.falsificationTest && (
-                          <div className="rounded border border-[var(--border)] px-2.5 py-1.5 leading-relaxed">
-                            <span className="font-medium">{t('falsificationTest')}: </span>
-                            <span className="text-[var(--muted-foreground)]">
-                              {br.falsificationTest}
-                            </span>
-                          </div>
-                        )}
+                          );
+                        })()}
 
                         {br.candidateSnippet && (
                           <div className="space-y-2 border-t border-[var(--border)] pt-2.5">
@@ -683,7 +761,13 @@ export function WorkbenchDrawer({
                         {p.userMessage}
                       </div>
                       <div className="mr-3 space-y-2 rounded-lg border border-[var(--border)] bg-[var(--background)] p-3 leading-relaxed">
-                        <p className="whitespace-pre-wrap">{p.reply}</p>
+                        <CollapsibleText
+                          text={p.reply}
+                          className="whitespace-pre-wrap"
+                          threshold={320}
+                          expandLabel={t('expandText')}
+                          collapseLabel={t('collapseText')}
+                        />
                         {p.sharpQuestion && (
                           <div className="flex items-start justify-between gap-2 rounded bg-[var(--secondary)] px-2.5 py-1.5 text-[11px]">
                             <div>
@@ -859,7 +943,12 @@ export function WorkbenchDrawer({
                         {entry.model} · {formatCostUsd(entry.costNanos)}
                       </span>
                     </div>
-                    <p className="text-xs leading-relaxed">{p.overallSummary}</p>
+                    <CollapsibleText
+                      text={p.overallSummary}
+                      className="text-xs leading-relaxed whitespace-pre-wrap"
+                      expandLabel={t('expandText')}
+                      collapseLabel={t('collapseText')}
+                    />
                   </div>
 
                   {renderIssueGroup(t('argumentSplits'), p.argumentSplits ?? [])}
