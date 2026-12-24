@@ -7,17 +7,23 @@ import {
   listNormModels,
   normChatComplete,
   normWebSearch,
+  stripReasoningMarkup,
   type NormSearchSource,
   type SearchModel,
 } from '../norm';
 import {
   buildDeductionMessages,
   buildDialogueMessages,
+  buildJsonRepairMessages,
   buildResearchSynthesisMessages,
   buildSearchPlanMessages,
   buildStructureAuditMessages,
+  clampText,
+  detectContentLanguage,
   extractJsonFromModelOutput,
+  looksLikeChainOfThought,
   verifyEvidenceCards,
+  type ContentLanguage,
   type DeductionPayload,
   type ResearchPayload,
   type StructureAuditPayload,
@@ -32,7 +38,7 @@ function normBase(env: Env): string {
   return env.NORM_BASE_URL?.trim() || DEFAULT_NORM_BASE_URL;
 }
 
-function readLang(raw: unknown): 'zh' | 'en' {
+function readLang(raw: unknown): ContentLanguage {
   return raw === 'en' ? 'en' : 'zh';
 }
 
@@ -43,6 +49,73 @@ function findBlockOrThrow(blocks: ThinkerBlock[], blockId: string): ThinkerBlock
     fail(400, 'block_empty', 'Write at least a short claim or question in this block first');
   }
   return found;
+}
+
+function cleanStringList(raw: unknown, maxItems: number, maxItemChars: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .slice(0, maxItems)
+    .map((s) => clampText(s, maxItemChars));
+}
+
+async function parseStructuredOrRepair(options: {
+  base: string;
+  apiKey: string;
+  model: string;
+  rawContent: string;
+  schemaHint: string;
+  lang: ContentLanguage;
+  sessionId: string;
+  fetcher: typeof fetch;
+  allowPlainTextFallback?: boolean;
+}): Promise<{
+  parsed: Record<string, unknown> | null;
+  fallbackText?: string;
+  extraCostNanos: number;
+}> {
+  try {
+    return {
+      parsed: extractJsonFromModelOutput(options.rawContent),
+      extraCostNanos: 0,
+    };
+  } catch {
+    let extraCostNanos = 0;
+    try {
+      const repairRes = await normChatComplete(
+        options.base,
+        options.apiKey,
+        {
+          model: options.model,
+          messages: buildJsonRepairMessages(options.rawContent, options.schemaHint, options.lang),
+          temperature: 0.1,
+          maxTokens: 1800,
+          jsonMode: true,
+          sessionId: `${options.sessionId}:repair`,
+        },
+        options.fetcher,
+      );
+      extraCostNanos += repairRes.costNanos;
+      return {
+        parsed: extractJsonFromModelOutput(repairRes.content),
+        extraCostNanos,
+      };
+    } catch {
+      if (options.allowPlainTextFallback && !looksLikeChainOfThought(options.rawContent)) {
+        const cleaned = clampText(stripReasoningMarkup(options.rawContent), 320);
+        if (cleaned) {
+          return { parsed: null, fallbackText: cleaned, extraCostNanos };
+        }
+      }
+      fail(
+        502,
+        'model_invalid_structured_output',
+        options.lang === 'zh'
+          ? '模型输出了未完成或非结构化的推理过程，未写入侧栏。请重试或切换更稳定的模型。'
+          : 'Model returned incomplete or unstructured reasoning instead of a concise result. Please retry or switch models.',
+      );
+    }
+  }
 }
 
 export function createAiRoutes(options: AiRouteOptions = {}) {
@@ -72,7 +145,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     const documentId = typeof body.documentId === 'string' ? body.documentId.trim() : '';
     const blockId = typeof body.blockId === 'string' ? body.blockId.trim() : '';
     const model = typeof body.model === 'string' ? body.model.trim() : '';
-    const lang = readLang(body.lang);
+    const uiLang = readLang(body.lang);
     const userFocus = typeof body.userFocus === 'string' ? body.userFocus.trim().slice(0, 1000) : '';
 
     if (!documentId || !blockId) fail(400, 'target_required', 'documentId and blockId are required');
@@ -84,29 +157,35 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     const markup = body.markup ? parseMarkup(body.markup) : storedDoc.markup;
     const title = typeof body.title === 'string' ? body.title : storedDoc.title;
     const block = findBlockOrThrow(markup.blocks, blockId);
+    const lang = detectContentLanguage({
+      targetText: block.text,
+      userInput: userFocus,
+      title,
+      blocks: markup.blocks,
+      fallback: uiLang,
+    });
     const styleSamples = await listStyleSamples(c.env.DB, workspaceHash, 6);
 
     const base = normBase(c.env);
     let totalCostNanos = 0;
 
-    const planMessages = buildSearchPlanMessages(title, block, markup, userFocus, lang);
-    const planRes = await normChatComplete(
-      base,
-      apiKey,
-      {
-        model,
-        messages: planMessages,
-        temperature: 0.2,
-        maxTokens: 320,
-        jsonMode: true,
-        sessionId: `${documentId}:${blockId}`,
-      },
-      fetcher,
-    );
-    totalCostNanos += planRes.costNanos;
-
     let queries: string[] = [];
     try {
+      const planMessages = buildSearchPlanMessages(title, block, markup, userFocus, lang);
+      const planRes = await normChatComplete(
+        base,
+        apiKey,
+        {
+          model,
+          messages: planMessages,
+          temperature: 0.2,
+          maxTokens: 1200,
+          jsonMode: true,
+          sessionId: `${documentId}:${blockId}`,
+        },
+        fetcher,
+      );
+      totalCostNanos += planRes.costNanos;
       const parsed = extractJsonFromModelOutput(planRes.content);
       if (Array.isArray(parsed.queries)) {
         queries = parsed.queries
@@ -186,7 +265,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
         model,
         messages: synthMessages,
         temperature: 0.25,
-        maxTokens: 1600,
+        maxTokens: 3200,
         jsonMode: true,
         sessionId: `${documentId}:${blockId}`,
       },
@@ -194,13 +273,21 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     );
     totalCostNanos += synthRes.costNanos;
 
-    let parsedSynth: Record<string, unknown> = {};
-    try {
-      parsedSynth = extractJsonFromModelOutput(synthRes.content);
-    } catch {
-      parsedSynth = { verdictSummary: synthRes.content };
-    }
+    const structured = await parseStructuredOrRepair({
+      base,
+      apiKey,
+      model,
+      rawContent: synthRes.content,
+      schemaHint:
+        '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
+      lang,
+      sessionId: `${documentId}:${blockId}`,
+      fetcher,
+      allowPlainTextFallback: true,
+    });
+    totalCostNanos += structured.extraCostNanos;
 
+    const parsedSynth = structured.parsed ?? {};
     const evidenceCards = verifyEvidenceCards(parsedSynth.evidenceCards, collectedSources);
     const confidence =
       parsedSynth.confidence === 'high' ||
@@ -211,24 +298,24 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
           ? 'medium'
           : 'low';
 
+    const rawSummary =
+      typeof parsedSynth.verdictSummary === 'string' && parsedSynth.verdictSummary.trim()
+        ? parsedSynth.verdictSummary
+        : (structured.fallbackText ?? '');
+
     const payload: ResearchPayload = {
       queries,
       searchModelUsed: activeSearchModel,
       ...(searchWarning ? { searchWarning } : {}),
-      verdictSummary:
-        typeof parsedSynth.verdictSummary === 'string'
-          ? parsedSynth.verdictSummary.trim()
-          : synthRes.content.trim(),
+      verdictSummary: clampText(rawSummary, 320),
       confidence,
       evidenceCards,
-      blindSpots: Array.isArray(parsedSynth.blindSpots)
-        ? parsedSynth.blindSpots.filter((s): s is string => typeof s === 'string').slice(0, 6)
-        : [],
-      followUpQuestions: Array.isArray(parsedSynth.followUpQuestions)
-        ? parsedSynth.followUpQuestions.filter((s): s is string => typeof s === 'string').slice(0, 5)
-        : [],
+      blindSpots: cleanStringList(parsedSynth.blindSpots, 3, 140),
+      followUpQuestions: cleanStringList(parsedSynth.followUpQuestions, 2, 140),
       candidateSnippet:
-        typeof parsedSynth.candidateSnippet === 'string' ? parsedSynth.candidateSnippet.trim() : '',
+        typeof parsedSynth.candidateSnippet === 'string'
+          ? clampText(parsedSynth.candidateSnippet, 280)
+          : '',
       rawSourcesCount: collectedSources.length,
     };
 
@@ -261,7 +348,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     const documentId = typeof body.documentId === 'string' ? body.documentId.trim() : '';
     const blockId = typeof body.blockId === 'string' ? body.blockId.trim() : '';
     const model = typeof body.model === 'string' ? body.model.trim() : '';
-    const lang = readLang(body.lang);
+    const uiLang = readLang(body.lang);
     const userPrompt =
       typeof body.userPrompt === 'string' ? body.userPrompt.trim().slice(0, 1200) : '';
 
@@ -274,6 +361,13 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     const markup = body.markup ? parseMarkup(body.markup) : storedDoc.markup;
     const title = typeof body.title === 'string' ? body.title : storedDoc.title;
     const block = findBlockOrThrow(markup.blocks, blockId);
+    const lang = detectContentLanguage({
+      targetText: block.text,
+      userInput: userPrompt,
+      title,
+      blocks: markup.blocks,
+      fallback: uiLang,
+    });
     const styleSamples = await listStyleSamples(c.env.DB, workspaceHash, 6);
 
     const messages = buildDeductionMessages({
@@ -285,53 +379,64 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       lang,
     });
 
+    const base = normBase(c.env);
     const res = await normChatComplete(
-      normBase(c.env),
+      base,
       apiKey,
       {
         model,
         messages,
-        temperature: 0.45,
-        maxTokens: 2000,
+        temperature: 0.4,
+        maxTokens: 3600,
         jsonMode: true,
         sessionId: `${documentId}:${blockId}`,
       },
       fetcher,
     );
 
-    let parsed: Record<string, unknown> = {};
-    try {
-      parsed = extractJsonFromModelOutput(res.content);
-    } catch {
-      parsed = { coreTension: res.content, branches: [] };
-    }
+    const structured = await parseStructuredOrRepair({
+      base,
+      apiKey,
+      model,
+      rawContent: res.content,
+      schemaHint:
+        '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
+      lang,
+      sessionId: `${documentId}:${blockId}`,
+      fetcher,
+      allowPlainTextFallback: false,
+    });
 
+    const parsed = structured.parsed ?? {};
     const rawBranches = Array.isArray(parsed.branches) ? parsed.branches : [];
     const branches = rawBranches
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-      .slice(0, 5)
+      .slice(0, 4)
       .map((b, idx) => ({
         id: typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `br_${idx + 1}`,
-        title: typeof b.title === 'string' ? b.title.trim() : `Branch ${idx + 1}`,
-        hypothesis: typeof b.hypothesis === 'string' ? b.hypothesis.trim() : '',
-        reasoningChain: Array.isArray(b.reasoningChain)
-          ? b.reasoningChain.filter((s): s is string => typeof s === 'string')
-          : [],
-        assumptions: Array.isArray(b.assumptions)
-          ? b.assumptions.filter((s): s is string => typeof s === 'string')
-          : [],
-        blindSpot: typeof b.blindSpot === 'string' ? b.blindSpot.trim() : '',
-        falsificationTest: typeof b.falsificationTest === 'string' ? b.falsificationTest.trim() : '',
-        candidateSnippet: typeof b.candidateSnippet === 'string' ? b.candidateSnippet.trim() : '',
+        title: clampText(
+          typeof b.title === 'string' && b.title.trim() ? b.title : `Branch ${idx + 1}`,
+          80,
+        ),
+        hypothesis: clampText(typeof b.hypothesis === 'string' ? b.hypothesis : '', 200),
+        reasoningChain: cleanStringList(b.reasoningChain, 4, 140),
+        assumptions: cleanStringList(b.assumptions, 3, 120),
+        blindSpot: clampText(typeof b.blindSpot === 'string' ? b.blindSpot : '', 180),
+        falsificationTest: clampText(
+          typeof b.falsificationTest === 'string' ? b.falsificationTest : '',
+          180,
+        ),
+        candidateSnippet: clampText(
+          typeof b.candidateSnippet === 'string' ? b.candidateSnippet : '',
+          280,
+        ),
       }));
 
     const payload: DeductionPayload = {
-      coreTension: typeof parsed.coreTension === 'string' ? parsed.coreTension.trim() : '',
-      framingNote: typeof parsed.framingNote === 'string' ? parsed.framingNote.trim() : '',
+      coreTension: clampText(typeof parsed.coreTension === 'string' ? parsed.coreTension : '', 220),
+      framingNote: clampText(typeof parsed.framingNote === 'string' ? parsed.framingNote : '', 200),
       branches,
-      missingVariables: Array.isArray(parsed.missingVariables)
-        ? parsed.missingVariables.filter((s): s is string => typeof s === 'string').slice(0, 6)
-        : [],
+      missingVariables: cleanStringList(parsed.missingVariables, 3, 140),
     };
 
     const entry = await saveWorkbenchEntry(c.env.DB, workspaceHash, {
@@ -341,7 +446,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       prompt: userPrompt || block.text.slice(0, 280),
       payload,
       model: res.model,
-      costNanos: res.costNanos,
+      costNanos: res.costNanos + structured.extraCostNanos,
     });
 
     return c.json({ entry });
@@ -365,7 +470,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     const blockId = typeof body.blockId === 'string' ? body.blockId.trim() : '';
     const model = typeof body.model === 'string' ? body.model.trim() : '';
     const message = typeof body.message === 'string' ? body.message.trim().slice(0, 2000) : '';
-    const lang = readLang(body.lang);
+    const uiLang = readLang(body.lang);
 
     if (!documentId || !blockId) fail(400, 'target_required', 'documentId and blockId are required');
     if (!model) fail(400, 'model_required', 'Select a Norm chat model in Settings first');
@@ -377,6 +482,13 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     const markup = body.markup ? parseMarkup(body.markup) : storedDoc.markup;
     const title = typeof body.title === 'string' ? body.title : storedDoc.title;
     const block = findBlockOrThrow(markup.blocks, blockId);
+    const lang = detectContentLanguage({
+      targetText: block.text,
+      userInput: message,
+      title,
+      blocks: markup.blocks,
+      fallback: uiLang,
+    });
     const styleSamples = await listStyleSamples(c.env.DB, workspaceHash, 6);
 
     const history: Array<{ role: 'user' | 'assistant'; content: string }> = Array.isArray(
@@ -406,35 +518,49 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       lang,
     });
 
+    const base = normBase(c.env);
     const res = await normChatComplete(
-      normBase(c.env),
+      base,
       apiKey,
       {
         model,
         messages,
-        temperature: 0.4,
-        maxTokens: 1200,
+        temperature: 0.35,
+        maxTokens: 2400,
         jsonMode: true,
         sessionId: `${documentId}:${blockId}`,
       },
       fetcher,
     );
 
-    let parsed: Record<string, unknown> = {};
-    try {
-      parsed = extractJsonFromModelOutput(res.content);
-    } catch {
-      parsed = { reply: res.content };
-    }
+    const structured = await parseStructuredOrRepair({
+      base,
+      apiKey,
+      model,
+      rawContent: res.content,
+      schemaHint:
+        '{"reply": string, "candidateSnippet": string | null, "sharpQuestion": string}',
+      lang,
+      sessionId: `${documentId}:${blockId}`,
+      fetcher,
+      allowPlainTextFallback: true,
+    });
+
+    const parsed = structured.parsed ?? {};
+    const rawReply =
+      typeof parsed.reply === 'string' && parsed.reply.trim()
+        ? parsed.reply
+        : (structured.fallbackText ?? '');
 
     const payload = {
       userMessage: message,
-      reply: typeof parsed.reply === 'string' ? parsed.reply.trim() : res.content.trim(),
+      reply: clampText(rawReply, 900),
       candidateSnippet:
         typeof parsed.candidateSnippet === 'string' && parsed.candidateSnippet.trim()
-          ? parsed.candidateSnippet.trim()
+          ? clampText(parsed.candidateSnippet, 280)
           : null,
-      sharpQuestion: typeof parsed.sharpQuestion === 'string' ? parsed.sharpQuestion.trim() : '',
+      sharpQuestion:
+        typeof parsed.sharpQuestion === 'string' ? clampText(parsed.sharpQuestion, 180) : '',
     };
 
     const entry = await saveWorkbenchEntry(c.env.DB, workspaceHash, {
@@ -444,7 +570,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       prompt: message,
       payload,
       model: res.model,
-      costNanos: res.costNanos,
+      costNanos: res.costNanos + structured.extraCostNanos,
     });
 
     return c.json({ entry });
@@ -463,7 +589,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
 
     const documentId = typeof body.documentId === 'string' ? body.documentId.trim() : '';
     const model = typeof body.model === 'string' ? body.model.trim() : '';
-    const lang = readLang(body.lang);
+    const uiLang = readLang(body.lang);
 
     if (!documentId) fail(400, 'document_required', 'documentId is required');
     if (!model) fail(400, 'model_required', 'Select a Norm chat model in Settings first');
@@ -478,48 +604,65 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       fail(400, 'document_too_short', 'Write a few sentences before running a structure audit');
     }
 
+    const lang = detectContentLanguage({
+      title,
+      blocks: markup.blocks,
+      fallback: uiLang,
+    });
+
+    const base = normBase(c.env);
     const messages = buildStructureAuditMessages({ title, markup, stats, lang });
     const res = await normChatComplete(
-      normBase(c.env),
+      base,
       apiKey,
       {
         model,
         messages,
         temperature: 0.25,
-        maxTokens: 1600,
+        maxTokens: 3200,
         jsonMode: true,
         sessionId: `${documentId}:audit`,
       },
       fetcher,
     );
 
-    let parsed: Record<string, unknown> = {};
-    try {
-      parsed = extractJsonFromModelOutput(res.content);
-    } catch {
-      parsed = { overallSummary: res.content };
-    }
+    const structured = await parseStructuredOrRepair({
+      base,
+      apiKey,
+      model,
+      rawContent: res.content,
+      schemaHint:
+        '{"overallSummary": string, "thesisClarity": "sharp"|"mixed"|"diffuse", "argumentSplits": [{"blockId":string,"section":string,"severity":"high"|"medium"|"low","issue":string,"suggestion":string}], "balanceIssues": [...], "unsupportedClaims": [...], "nextActions": string[]}',
+      lang,
+      sessionId: `${documentId}:audit`,
+      fetcher,
+      allowPlainTextFallback: true,
+    });
 
-    const parseIssues = (raw: unknown): StructureAuditPayload["argumentSplits"] =>
+    const parsed = structured.parsed ?? {};
+    const parseIssues = (raw: unknown): StructureAuditPayload['argumentSplits'] =>
       Array.isArray(raw)
         ? raw
             .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-            .slice(0, 8)
+            .slice(0, 5)
             .map((i) => ({
               blockId: typeof i.blockId === 'string' ? i.blockId.trim() : '',
-              section: typeof i.section === 'string' ? i.section.trim() : '',
-              severity:
-                (i.severity === 'high' || i.severity === 'medium' || i.severity === 'low' ? i.severity : 'medium') as 'high' | 'medium' | 'low',
-              issue: typeof i.issue === 'string' ? i.issue.trim() : '',
-              suggestion: typeof i.suggestion === 'string' ? i.suggestion.trim() : '',
+              section: clampText(typeof i.section === 'string' ? i.section : '', 70),
+              severity: (i.severity === 'high' || i.severity === 'medium' || i.severity === 'low'
+                ? i.severity
+                : 'medium') as 'high' | 'medium' | 'low',
+              issue: clampText(typeof i.issue === 'string' ? i.issue : '', 200),
+              suggestion: clampText(typeof i.suggestion === 'string' ? i.suggestion : '', 200),
             }))
         : [];
 
+    const rawSummary =
+      typeof parsed.overallSummary === 'string' && parsed.overallSummary.trim()
+        ? parsed.overallSummary
+        : (structured.fallbackText ?? '');
+
     const payload: StructureAuditPayload = {
-      overallSummary:
-        typeof parsed.overallSummary === 'string'
-          ? parsed.overallSummary.trim()
-          : res.content.trim(),
+      overallSummary: clampText(rawSummary, 320),
       thesisClarity:
         parsed.thesisClarity === 'sharp' ||
         parsed.thesisClarity === 'mixed' ||
@@ -529,9 +672,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       argumentSplits: parseIssues(parsed.argumentSplits),
       balanceIssues: parseIssues(parsed.balanceIssues),
       unsupportedClaims: parseIssues(parsed.unsupportedClaims),
-      nextActions: Array.isArray(parsed.nextActions)
-        ? parsed.nextActions.filter((s): s is string => typeof s === 'string').slice(0, 6)
-        : [],
+      nextActions: cleanStringList(parsed.nextActions, 4, 160),
     };
 
     const entry = await saveWorkbenchEntry(c.env.DB, workspaceHash, {
@@ -541,7 +682,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       prompt: 'Full-document structure audit',
       payload,
       model: res.model,
-      costNanos: res.costNanos,
+      costNanos: res.costNanos + structured.extraCostNanos,
     });
 
     return c.json({ entry, stats });

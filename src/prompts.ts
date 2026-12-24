@@ -1,5 +1,7 @@
-import type { ChatMessage, NormSearchSource } from './norm';
+import { stripReasoningMarkup, type ChatMessage, type NormSearchSource } from './norm';
 import type { DocumentStats, ThinkerBlock, ThinkerMarkupV2 } from './markup';
+
+export type ContentLanguage = 'zh' | 'en';
 
 export interface StyleSampleRecord {
   id: string;
@@ -69,35 +71,233 @@ export const PLAIN_LANGUAGE_DISCIPLINE = [
   'LANGUAGE VALUE (NON-NEGOTIABLE):',
   '- Write like a mathematician or physicist doing a proof—NOT like a columnist or essayist.',
   '- Use the plainest, shortest, most direct everyday sentences possible.',
-  '- Strictly FORBID ornate rhetoric, lyrical prose, grand metaphors, buzzwords, or AI clichés (e.g., "值得注意的是", "综上所述", "范式转移", "赋能", "本质上来说", "It is worth noting", "fundamentally transforms", "tapestry", "delve").',
+  '- Strictly FORBID ornate rhetoric, lyrical prose, grand metaphors, buzzwords, or AI clichés (e.g., "It is worth noting", "fundamentally transforms", "tapestry", "delve").',
   '- State only premises, causal steps, numbers, edge cases, counterexamples, and explicit unknowns.',
+  '- Output ONLY the final compact JSON object. Never include chain-of-thought, preamble, or commentary outside JSON.',
 ].join('\n');
 
-export function extractJsonFromModelOutput(raw: string): Record<string, unknown> {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced?.[1]?.trim() ?? trimmed;
+export const PLAIN_LANGUAGE_DISCIPLINE_ZH = [
+  '语言价值观（不可妥协）：',
+  '- 像数学家或物理学家写证明一样表达，绝不写成专栏散文。',
+  '- 用最朴素、简短、直白的日常短句，能一句话说清绝不写两句。',
+  '- 严禁华丽辞藻、抒情修辞、宏大比喻与 AI 套话（如「值得注意的是」「综上所述」「范式转移」「赋能」「本质上来说」「显而易见」）。',
+  '- 只陈述前提、因果、数字、边界条件、反例与明确未知。',
+  '- 只输出最终的紧凑 JSON 对象，严禁在 JSON 前后输出思考过程、分析步骤或任何多余文字。',
+].join('\n');
+
+function countLanguageSignals(text: string): { han: number; latinLetters: number } {
+  const han = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latinLetters = (text.match(/[A-Za-z]/g) ?? []).length;
+  return { han, latinLetters };
+}
+
+export function detectContentLanguage(options: {
+  targetText?: string;
+  userInput?: string;
+  title?: string;
+  blocks?: Array<{ text: string }>;
+  fallback?: ContentLanguage;
+}): ContentLanguage {
+  const fallback: ContentLanguage = options.fallback === 'en' ? 'en' : 'zh';
+
+  const decide = (text: string): ContentLanguage | null => {
+    const trimmed = text.trim();
+    if (!trimmed) return null;
+    const { han, latinLetters } = countLanguageSignals(trimmed);
+    if (han === 0 && latinLetters === 0) return null;
+    if (han >= 2 && han * 3 >= latinLetters) return 'zh';
+    if (latinLetters >= 6 && han * 3 < latinLetters) return 'en';
+    if (han > 0 && latinLetters === 0) return 'zh';
+    if (latinLetters > 0 && han === 0) return 'en';
+    return null;
+  };
+
+  const primary = [options.userInput ?? '', options.targetText ?? ''].join(' ');
+  const primaryDecision = decide(primary);
+  if (primaryDecision) return primaryDecision;
+
+  const docText = [options.title ?? '', ...(options.blocks ?? []).map((b) => b.text)].join(' ');
+  const docDecision = decide(docText);
+  if (docDecision) return docDecision;
+
+  return fallback;
+}
+
+function findBalancedJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          candidates.push(text.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return candidates;
+}
+
+function tryParseObject(raw: string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(candidate);
+    const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
   } catch {
-    const start = candidate.indexOf('{');
-    const end = candidate.lastIndexOf('}');
-    if (start !== -1 && end > start) {
-      const parsed = JSON.parse(candidate.slice(start, end + 1));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    }
+    // ignore
   }
+  return null;
+}
+
+export function extractJsonFromModelOutput(raw: string): Record<string, unknown> {
+  const cleaned = stripReasoningMarkup(raw);
+  if (!cleaned) {
+    throw new Error('Model returned empty content after stripping reasoning tags');
+  }
+
+  const direct = tryParseObject(cleaned);
+  if (direct) return direct;
+
+  const fenceMatches = Array.from(cleaned.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi));
+  for (let i = fenceMatches.length - 1; i >= 0; i -= 1) {
+    const inner = fenceMatches[i][1]?.trim();
+    if (!inner) continue;
+    const parsed = tryParseObject(inner);
+    if (parsed) return parsed;
+  }
+
+  const balanced = findBalancedJsonObjects(cleaned);
+  for (let i = balanced.length - 1; i >= 0; i -= 1) {
+    const parsed = tryParseObject(balanced[i]);
+    if (parsed) return parsed;
+  }
+
   throw new Error('Model did not return a valid JSON object');
 }
 
-export function formatStyleCalibration(samples: StyleSampleRecord[]): string {
+export function looksLikeChainOfThought(raw: string): boolean {
+  const trimmed = stripReasoningMarkup(raw);
+  if (!trimmed) return true;
+  if (trimmed.startsWith('{') || trimmed.startsWith('```')) return true;
+
+  const head = trimmed.slice(0, 260);
+  const cotPatterns = [
+    /^(we need to|let'?s |first,\s*let'?s|okay,\s*let'?s|i need to|thinking process:|step 1[:.]|to verify this claim|the user wants|let me )/i,
+    /^(我们需要|让我先|首先[，,]\s*(我们|需要|分析)|思考过程[:：]|第一步[:：]|分析[:：])/,
+    /\bSource\s+1\s*:/i,
+    /\bSource\s+2\s*:/i,
+  ];
+  return cotPatterns.some((re) => re.test(head) || re.test(trimmed.slice(0, 800)));
+}
+
+export function clampText(text: string, maxChars: number): string {
+  const normalized = text.replace(/\r\n/g, '\n').replace(/[ \t]+\n/g, '\n').trim();
+  if (normalized.length <= maxChars) return normalized;
+  const slice = normalized.slice(0, maxChars - 1);
+  const boundary = Math.max(
+    slice.lastIndexOf('。'),
+    slice.lastIndexOf('！'),
+    slice.lastIndexOf('？'),
+    slice.lastIndexOf('. '),
+    slice.lastIndexOf('; '),
+    slice.lastIndexOf('；'),
+  );
+  if (boundary >= Math.floor(maxChars * 0.6)) {
+    return slice.slice(0, boundary + 1).trim();
+  }
+  return `${slice.trimEnd()}…`;
+}
+
+export function buildJsonRepairMessages(
+  rawDraft: string,
+  schemaHint: string,
+  lang: ContentLanguage,
+): ChatMessage[] {
+  const trimmedDraft = stripReasoningMarkup(rawDraft).slice(-3500);
+  if (lang === 'zh') {
+    return [
+      {
+        role: 'system',
+        content: [
+          '你是严格的 JSON 压缩提取器。',
+          '把给定草稿中的核心结论压缩为指定结构的合法 JSON 对象。',
+          '要求：',
+          '1. 只输出 JSON，不要输出任何分析、思考过程或 Markdown 围栏。',
+          '2. 所有文字字段必须使用最朴素、极简的简体中文，删除一切过程性废话。',
+          `目标 JSON 结构：${schemaHint}`,
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: `将以下草稿压缩提取为紧凑的简体中文 JSON：\n\n${trimmedDraft}`,
+      },
+    ];
+  }
+
+  return [
+    {
+      role: 'system',
+      content: [
+        'You are a strict JSON condenser.',
+        'Extract only the final conclusions from the draft into the exact JSON schema below.',
+        'Rules:',
+        '1. Output ONLY raw JSON. No reasoning trace, no markdown fences, no commentary.',
+        '2. Keep every field plain, direct, and minimal English.',
+        `Target JSON schema: ${schemaHint}`,
+      ].join('\n'),
+    },
+    {
+      role: 'user',
+      content: `Condense this draft into compact English JSON:\n\n${trimmedDraft}`,
+    },
+  ];
+}
+
+export function formatStyleCalibration(
+  samples: StyleSampleRecord[],
+  lang: ContentLanguage = 'en',
+): string {
   if (samples.length === 0) return '';
   const selected = samples.slice(0, 6);
+  if (lang === 'zh') {
+    const lines = ['作者风格校准（学习作者如何把 AI 废话删改回最朴素直接的表达）：'];
+    for (let i = 0; i < selected.length; i += 1) {
+      const s = selected[i];
+      lines.push(
+        `[样本 ${i + 1}]`,
+        `AI 原文：${s.aiText.slice(0, 320)}`,
+        `作者改写：${s.humanText.slice(0, 320)}`,
+      );
+    }
+    return lines.join('\n');
+  }
+
   const lines = [
     'AUTHOR VOICE CALIBRATION (Match how the author stripped AI verbosity down to plain, direct reasoning):',
   ];
@@ -105,8 +305,8 @@ export function formatStyleCalibration(samples: StyleSampleRecord[]): string {
     const s = selected[i];
     lines.push(
       `[Example ${i + 1}]`,
-      `AI Draft: ${s.aiText.slice(0, 500)}`,
-      `Author Rewrite: ${s.humanText.slice(0, 500)}`,
+      `AI Draft: ${s.aiText.slice(0, 320)}`,
+      `Author Rewrite: ${s.humanText.slice(0, 320)}`,
     );
   }
   return lines.join('\n');
@@ -116,22 +316,28 @@ export function formatProofContext(
   title: string,
   markup: ThinkerMarkupV2,
   targetBlockId?: string,
+  lang: ContentLanguage = 'en',
 ): string {
-  const lines: string[] = [`Proof Topic: ${title || '(Untitled)'}`];
+  const header =
+    lang === 'zh'
+      ? `证明主题：${title || '（未命名）'}`
+      : `Proof Topic: ${title || '(Untitled)'}`;
+  const lines: string[] = [header];
   for (const block of markup.blocks) {
     const indent = '  '.repeat(block.depth);
-    const marker = block.id === targetBlockId ? ' >>> [TARGET NODE]' : '';
+    const marker =
+      block.id === targetBlockId
+        ? lang === 'zh'
+          ? ' >>> [当前锚定节点]'
+          : ' >>> [TARGET NODE]'
+        : '';
     const originTag =
       block.origin === 'human' ? 'H' : block.origin === 'human_edited_ai' ? 'H~AI' : 'AI';
-    lines.push(`${indent}[${block.id} | ${block.kind.toUpperCase()} | d${block.depth} | ${originTag}]${marker} ${block.text}`);
+    lines.push(
+      `${indent}[${block.id} | ${block.kind.toUpperCase()} | d${block.depth} | ${originTag}]${marker} ${block.text}`,
+    );
   }
   return lines.join('\n');
-}
-
-function langInstruction(lang: 'zh' | 'en'): string {
-  return lang === 'zh'
-    ? 'Respond in plain, unadorned, concise Simplified Chinese (unless quoting English primary sources).'
-    : 'Respond in plain, unadorned, concise English.';
 }
 
 export function buildSearchPlanMessages(
@@ -139,25 +345,48 @@ export function buildSearchPlanMessages(
   block: ThinkerBlock,
   markup: ThinkerMarkupV2,
   userFocus: string,
-  lang: 'zh' | 'en',
+  lang: ContentLanguage,
 ): ChatMessage[] {
+  if (lang === 'zh') {
+    return [
+      {
+        role: 'system',
+        content: [
+          '你是 Thinker 的联网检索词规划器。',
+          '针对锚定的逻辑节点，生成 2 到 3 条简短、精准的搜索查询词，用于同时查找佐证与反例/边界数据。',
+          '规则：',
+          '1. 每条查询词必须短于 80 字符。',
+          '2. 优先使用中文查询词（涉及英文产品/论文时可混用英文关键词）。',
+          '3. 只输出合法 JSON，不输出任何解释：{"queries": ["查询1", "查询2"]}',
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: [
+          formatProofContext(title, markup, block.id, 'zh'),
+          userFocus.trim() ? `\n用户重点核验方向：${userFocus.trim()}` : '',
+          `\n当前锚定节点（${block.kind}）：\n${block.text}`,
+        ].join('\n'),
+      },
+    ];
+  }
+
   return [
     {
       role: 'system',
       content: [
         'You are an empirical verification planner for Thinker.',
         'Given a target proof node (question/hypothesis/explanation/open), generate 2 to 3 concise search queries aimed at BOTH confirming AND falsifying it with primary data, statistics, or empirical studies.',
-        'Each query MUST be under 95 characters.',
-        'Return strict JSON: {"queries": ["query 1", "query 2", "query 3"]}.',
+        'Each query MUST be under 90 characters.',
+        'Output ONLY strict JSON, with zero preamble: {"queries": ["query 1", "query 2"]}.',
       ].join('\n'),
     },
     {
       role: 'user',
       content: [
-        formatProofContext(title, markup, block.id),
+        formatProofContext(title, markup, block.id, 'en'),
         userFocus.trim() ? `\nSpecific verification focus: ${userFocus.trim()}` : '',
         `\nTarget node (${block.kind}):\n${block.text}`,
-        `\nLanguage context: ${lang}`,
       ].join('\n'),
     },
   ];
@@ -170,17 +399,61 @@ export function buildResearchSynthesisMessages(options: {
   userFocus: string;
   sources: NormSearchSource[];
   styleSamples: StyleSampleRecord[];
-  lang: 'zh' | 'en';
+  lang: ContentLanguage;
 }): ChatMessage[] {
-  const styleBlock = formatStyleCalibration(options.styleSamples);
+  const styleBlock = formatStyleCalibration(options.styleSamples, options.lang);
+  const topSources = options.sources.slice(0, 8);
+
+  if (options.lang === 'zh') {
+    const sourcesText =
+      topSources.length === 0
+        ? '（未获取到实时搜索结果。如实说明，严禁编造任何链接或数字。）'
+        : topSources
+            .map(
+              (s, idx) =>
+                `[${idx + 1}] 标题：${s.title ?? '（无标题）'}\nURL：${s.url}\n摘要：${(s.snippet ?? '（无摘要）').slice(0, 280)}`,
+            )
+            .join('\n\n');
+
+    return [
+      {
+        role: 'system',
+        content: [
+          '你是 Thinker 的联网求证核验器。用事实和数据直接检验论断，不迎合、不废话。',
+          PLAIN_LANGUAGE_DISCIPLINE_ZH,
+          '硬规则与篇幅上限：',
+          '1. 全部字段必须使用简体中文（专有名词/引用原文除外）。',
+          '2. evidenceCards 中的每个 sourceUrl 必须原样复制自下方「实时搜索来源」，严禁编造链接。',
+          '3. verdictSummary 严格控制在 1–2 句短话（不超过 90 字），直接给核验结论。',
+          '4. evidenceCards 仅保留最关键的 2–4 条；每条 headline ≤ 28 字、dataPoint ≤ 45 字、analysis 为 1 句短评（≤ 55 字）。',
+          '5. blindSpots 最多 3 条、followUpQuestions 最多 2 条，每条 1 句短话。',
+          '6. candidateSnippet 为 1–2 句最朴素的事实陈述（≤ 90 字），供作者按需采纳为证据节点。',
+          styleBlock,
+          '只输出严格 JSON：',
+          '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      },
+      {
+        role: 'user',
+        content: [
+          formatProofContext(options.title, options.markup, options.block.id, 'zh'),
+          options.userFocus.trim() ? `\n用户重点追问：${options.userFocus.trim()}` : '',
+          `\n当前锚定节点（${options.block.kind}）：\n${options.block.text}`,
+          `\n实时搜索来源：\n${sourcesText}`,
+        ].join('\n'),
+      },
+    ];
+  }
+
   const sourcesText =
-    options.sources.length === 0
+    topSources.length === 0
       ? '(No live web search results were returned. State this plainly; NEVER fabricate URLs or data.)'
-      : options.sources
-          .slice(0, 14)
+      : topSources
           .map(
             (s, idx) =>
-              `[${idx + 1}] Title: ${s.title ?? '(untitled)'}\nURL: ${s.url}\nSnippet: ${s.snippet ?? '(no snippet)'}`,
+              `[${idx + 1}] Title: ${s.title ?? '(untitled)'}\nURL: ${s.url}\nSnippet: ${(s.snippet ?? '(no snippet)').slice(0, 280)}`,
           )
           .join('\n\n');
 
@@ -190,14 +463,15 @@ export function buildResearchSynthesisMessages(options: {
       content: [
         'You are Thinker’s empirical proof verifier. Pressure-test the claim with hard evidence; never flatter.',
         PLAIN_LANGUAGE_DISCIPLINE,
-        langInstruction(options.lang),
-        'HARD RULES:',
-        '1. Every sourceUrl in evidenceCards MUST be copied verbatim from PROVIDED LIVE WEB SOURCES. Never invent a URL.',
-        '2. Separate evidence into supports, challenges, or nuances with concrete numbers/dates.',
-        '3. candidateSnippet must be a single plain, factual Evidence statement (1–2 short sentences) the author can pick into the proof.',
-        '4. Put any unresolved data gaps into blindSpots and followUpQuestions so the author can save them as Open nodes.',
+        'HARD RULES & LENGTH BUDGETS:',
+        '1. Respond strictly in concise, plain English.',
+        '2. Every sourceUrl in evidenceCards MUST be copied verbatim from PROVIDED LIVE WEB SOURCES. Never invent a URL.',
+        '3. verdictSummary: 1–2 short sentences MAX (<= 40 words). Direct verdict only.',
+        '4. evidenceCards: 2–4 sharpest items ONLY. Per card: headline <= 12 words, dataPoint <= 20 words, analysis = 1 short sentence (<= 25 words).',
+        '5. blindSpots: max 3 short bullets; followUpQuestions: max 2 short questions.',
+        '6. candidateSnippet: 1–2 plain factual sentences (<= 40 words) the author can adopt as an Evidence node.',
         styleBlock,
-        'Return strict JSON:',
+        'Output ONLY strict JSON:',
         '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
       ]
         .filter(Boolean)
@@ -206,7 +480,7 @@ export function buildResearchSynthesisMessages(options: {
     {
       role: 'user',
       content: [
-        formatProofContext(options.title, options.markup, options.block.id),
+        formatProofContext(options.title, options.markup, options.block.id, 'en'),
         options.userFocus.trim() ? `\nSpecific question: ${options.userFocus.trim()}` : '',
         `\nTARGET NODE (${options.block.kind}):\n${options.block.text}`,
         `\nPROVIDED LIVE WEB SOURCES:\n${sourcesText}`,
@@ -225,6 +499,7 @@ export function verifyEvidenceCards(
 
   const out: EvidenceCard[] = [];
   for (const item of rawCards) {
+    if (out.length >= 4) break;
     if (!item || typeof item !== 'object') continue;
     const c = item as Record<string, unknown>;
     const rawUrl = typeof c.sourceUrl === 'string' ? c.sourceUrl.trim() : '';
@@ -237,13 +512,20 @@ export function verifyEvidenceCards(
         : 'nuances';
     out.push({
       verdict,
-      headline: typeof c.headline === 'string' ? c.headline.trim() : matched.title ?? rawUrl,
-      dataPoint: typeof c.dataPoint === 'string' ? c.dataPoint.trim() : '',
-      analysis: typeof c.analysis === 'string' ? c.analysis.trim() : '',
-      sourceTitle:
+      headline: clampText(
+        typeof c.headline === 'string' && c.headline.trim()
+          ? c.headline
+          : (matched.title ?? rawUrl),
+        110,
+      ),
+      dataPoint: clampText(typeof c.dataPoint === 'string' ? c.dataPoint : '', 160),
+      analysis: clampText(typeof c.analysis === 'string' ? c.analysis : '', 200),
+      sourceTitle: clampText(
         typeof c.sourceTitle === 'string' && c.sourceTitle.trim()
-          ? c.sourceTitle.trim()
-          : matched.title ?? rawUrl,
+          ? c.sourceTitle
+          : (matched.title ?? rawUrl),
+        90,
+      ),
       sourceUrl: matched.url,
     });
   }
@@ -256,9 +538,43 @@ export function buildDeductionMessages(options: {
   markup: ThinkerMarkupV2;
   userPrompt: string;
   styleSamples: StyleSampleRecord[];
-  lang: 'zh' | 'en';
+  lang: ContentLanguage;
 }): ChatMessage[] {
-  const styleBlock = formatStyleCalibration(options.styleSamples);
+  const styleBlock = formatStyleCalibration(options.styleSamples, options.lang);
+
+  if (options.lang === 'zh') {
+    return [
+      {
+        role: 'system',
+        content: [
+          '你是 Thinker 的严谨逻辑推演引擎。把当前节点当作数学命题或开放问题，展开正交、互斥的推演分支。',
+          PLAIN_LANGUAGE_DISCIPLINE_ZH,
+          '硬规则与篇幅上限：',
+          '1. 全部字段必须使用简洁朴素的简体中文。',
+          '2. coreTension 与 framingNote 各限 1 句短话（≤ 60 字）。',
+          '3. 输出 3 个真正正交或互斥的分支（branches），绝不同义反复。',
+          '4. 每个分支保持极简：hypothesis 1 句（≤ 70 字）、reasoningChain 2–3 条短步（每步 ≤ 45 字）、assumptions 1–2 条、blindSpot 1 句、falsificationTest 1 句、candidateSnippet 1–2 句朴素表述（≤ 85 字）。',
+          '5. missingVariables 最多 3 条（每条 1 句）。',
+          styleBlock,
+          '只输出严格 JSON：',
+          '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      },
+      {
+        role: 'user',
+        content: [
+          formatProofContext(options.title, options.markup, options.block.id, 'zh'),
+          `\n当前锚定节点（${options.block.kind}）：\n${options.block.text}`,
+          options.userPrompt.trim()
+            ? `\n作者指定的推演约束：${options.userPrompt.trim()}`
+            : '\n请为该节点展开 3 条互斥或正交的简明逻辑分支。',
+        ].join('\n'),
+      },
+    ];
+  }
+
   return [
     {
       role: 'system',
@@ -266,14 +582,14 @@ export function buildDeductionMessages(options: {
         'You are Thinker’s rigorous logical deduction engine.',
         'Treat the author’s node like a theorem or open problem and derive a MECE set of contrasting logical paths BEFORE anything enters the proof.',
         PLAIN_LANGUAGE_DISCIPLINE,
-        langInstruction(options.lang),
-        'HARD RULES:',
-        '1. Produce 3 to 4 mutually exclusive or orthogonal branches—never cosmetic rewordings of the same point.',
-        '2. For each branch, list explicit assumptions, 2–4 crisp causal steps (reasoningChain), the primary blindSpot, and a concrete falsificationTest.',
-        '3. candidateSnippet must be 1–2 plain, direct sentences ready to be adopted as a Hypothesis, Breakdown, or Explanation.',
-        '4. Put genuinely unanswerable unknowns into missingVariables so the author can store them as Open nodes.',
+        'HARD RULES & LENGTH BUDGETS:',
+        '1. Respond strictly in concise, plain English.',
+        '2. coreTension & framingNote: 1 crisp sentence each (<= 25 words).',
+        '3. Produce 3 truly orthogonal or mutually exclusive branches—never cosmetic rewordings.',
+        '4. Keep every branch tight: hypothesis <= 25 words, reasoningChain = 2–3 short steps (<= 18 words each), assumptions = 1–2 items, blindSpot = 1 sentence, falsificationTest = 1 sentence, candidateSnippet = 1–2 plain sentences (<= 35 words).',
+        '5. missingVariables: max 3 crisp items.',
         styleBlock,
-        'Return strict JSON:',
+        'Output ONLY strict JSON:',
         '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
       ]
         .filter(Boolean)
@@ -282,11 +598,11 @@ export function buildDeductionMessages(options: {
     {
       role: 'user',
       content: [
-        formatProofContext(options.title, options.markup, options.block.id),
+        formatProofContext(options.title, options.markup, options.block.id, 'en'),
         `\nTARGET NODE (${options.block.kind}):\n${options.block.text}`,
         options.userPrompt.trim()
           ? `\nAuthor’s deduction constraint: ${options.userPrompt.trim()}`
-          : '\nDerive complete, contrasting logical branches for this node.',
+          : '\nDerive 3 concise, contrasting logical branches for this node.',
       ].join('\n'),
     },
   ];
@@ -299,33 +615,62 @@ export function buildDialogueMessages(options: {
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   userMessage: string;
   styleSamples: StyleSampleRecord[];
-  lang: 'zh' | 'en';
+  lang: ContentLanguage;
 }): ChatMessage[] {
-  const styleBlock = formatStyleCalibration(options.styleSamples);
-  const messages: ChatMessage[] = [
-    {
-      role: 'system',
-      content: [
-        'You are Thinker’s proof sparring partner, anchored to one logical node.',
-        PLAIN_LANGUAGE_DISCIPLINE,
-        langInstruction(options.lang),
-        'HARD RULES:',
-        '1. Attack weak premises, hidden leaps, and ambiguous definitions directly.',
-        '2. Return strict JSON: {"reply": string, "candidateSnippet": string | null, "sharpQuestion": string}.',
-        '   Only set candidateSnippet when a plain 1–2 sentence proof step emerged.',
-        styleBlock,
-      ]
-        .filter(Boolean)
-        .join('\n\n'),
-    },
-    {
-      role: 'user',
-      content: [
-        formatProofContext(options.title, options.markup, options.block.id),
-        `\nANCHORED NODE (${options.block.kind}):\n${options.block.text}`,
-      ].join('\n'),
-    },
-  ];
+  const styleBlock = formatStyleCalibration(options.styleSamples, options.lang);
+
+  const messages: ChatMessage[] =
+    options.lang === 'zh'
+      ? [
+          {
+            role: 'system',
+            content: [
+              '你是 Thinker 的证明陪练，只围绕当前锚定节点直接拆解前提漏洞、隐含跳跃与概念模糊。',
+              PLAIN_LANGUAGE_DISCIPLINE_ZH,
+              '硬规则与篇幅上限：',
+              '1. 必须使用朴素简洁的简体中文回复。',
+              '2. reply 严格控制在 2–4 句短话（不超过 160 字），直击核心，不铺垫不客套。',
+              '3. sharpQuestion 提出 1 句尖锐具体的反问（≤ 50 字）。',
+              '4. candidateSnippet 仅在讨论出可直接入文的 1–2 句朴素命题时填写（≤ 90 字），否则填 null。',
+              '只输出严格 JSON：{"reply": string, "candidateSnippet": string | null, "sharpQuestion": string}',
+              styleBlock,
+            ]
+              .filter(Boolean)
+              .join('\n\n'),
+          },
+          {
+            role: 'user',
+            content: [
+              formatProofContext(options.title, options.markup, options.block.id, 'zh'),
+              `\n当前锚定节点（${options.block.kind}）：\n${options.block.text}`,
+            ].join('\n'),
+          },
+        ]
+      : [
+          {
+            role: 'system',
+            content: [
+              'You are Thinker’s proof sparring partner, anchored to one logical node.',
+              PLAIN_LANGUAGE_DISCIPLINE,
+              'HARD RULES & LENGTH BUDGETS:',
+              '1. Respond strictly in concise, plain English.',
+              '2. Attack weak premises, hidden leaps, and ambiguous definitions directly.',
+              '3. reply: 2–4 short sentences MAX (<= 80 words). sharpQuestion: 1 crisp question.',
+              '4. Only set candidateSnippet (1–2 plain sentences) when a concrete proof step emerged; otherwise null.',
+              'Output ONLY strict JSON: {"reply": string, "candidateSnippet": string | null, "sharpQuestion": string}.',
+              styleBlock,
+            ]
+              .filter(Boolean)
+              .join('\n\n'),
+          },
+          {
+            role: 'user',
+            content: [
+              formatProofContext(options.title, options.markup, options.block.id, 'en'),
+              `\nANCHORED NODE (${options.block.kind}):\n${options.block.text}`,
+            ].join('\n'),
+          },
+        ];
 
   for (const turn of options.history.slice(-10)) {
     messages.push({ role: turn.role, content: turn.content });
@@ -338,15 +683,45 @@ export function buildStructureAuditMessages(options: {
   title: string;
   markup: ThinkerMarkupV2;
   stats: DocumentStats;
-  lang: 'zh' | 'en';
+  lang: ContentLanguage;
 }): ChatMessage[] {
   const branchReport = options.stats.branches
-    .map((b) => `- [${b.blockId} | ${b.kind}] ${b.label}: ${b.charCount} chars (${b.sharePct}%), ${b.blockCount} nodes`)
+    .map(
+      (b) =>
+        `- [${b.blockId} | ${b.kind}] ${b.label}: ${b.charCount} chars (${b.sharePct}%), ${b.blockCount} nodes`,
+    )
     .join('\n');
 
   const kindSummary = Object.entries(options.stats.countsByKind)
     .map(([k, v]) => `${k}=${v}`)
     .join(', ');
+
+  if (options.lang === 'zh') {
+    return [
+      {
+        role: 'system',
+        content: [
+          '你是 Thinker 的证明裁判，只审视整篇文稿的逻辑完整性，绝不代写正文。',
+          PLAIN_LANGUAGE_DISCIPLINE_ZH,
+          '检查三个精确维度（每类最多列 4 条最关键问题，每条 issue 和 suggestion 各限 1 句短话）：',
+          '  1. argumentSplits：问题/猜想/拆解分叉后未收敛，或未回答的问题未诚实转成「开放」节点。',
+          '  2. balanceIssues：篇幅失衡（铺垫过重、核心分支缺少解释或证据）。',
+          '  3. unsupportedClaims：缺少事实证据或因果机制的猜想/解释。',
+          'overallSummary 限 1–2 句短话（≤ 90 字），nextActions 最多 3 条。必须引用准确 blockId，全部使用简体中文。',
+          '只输出严格 JSON：',
+          '{"overallSummary": string, "thesisClarity": "sharp"|"mixed"|"diffuse", "argumentSplits": [{"blockId":string,"section":string,"severity":"high"|"medium"|"low","issue":string,"suggestion":string}], "balanceIssues": [...], "unsupportedClaims": [...], "nextActions": string[]}',
+        ].join('\n\n'),
+      },
+      {
+        role: 'user',
+        content: [
+          formatProofContext(options.title, options.markup, undefined, 'zh'),
+          `\n节点统计（${kindSummary}；共 ${options.stats.totalChars} 字；无证据支撑的猜想：${options.stats.unsupportedHypothesisIds.join(', ') || '无'}）`,
+          `\n主干占比：\n${branchReport}`,
+        ].join('\n'),
+      },
+    ];
+  }
 
   return [
     {
@@ -354,20 +729,19 @@ export function buildStructureAuditMessages(options: {
       content: [
         'You are Thinker’s proof referee auditing the logical integrity of an argument.',
         PLAIN_LANGUAGE_DISCIPLINE,
-        langInstruction(options.lang),
-        'Check three exact failure modes:',
+        'Check three exact failure modes (max 4 sharpest issues per category; 1 short sentence for issue and suggestion):',
         '  1. argumentSplits: Where a Question, Hypothesis, or Breakdown forks into branches that never converge, or leaves an unanswered Question that should be explicitly turned into an Open node.',
         '  2. balanceIssues: Where proof effort is lopsided (too much setup, too little explanation/evidence on core branches).',
         '  3. unsupportedClaims: Specific Hypotheses or Explanations lacking empirical Evidence or mechanism.',
-        'Reference exact blockIds. Never rewrite the essay.',
-        'Return strict JSON:',
+        'overallSummary: 1–2 short sentences (<= 40 words). nextActions: max 3 short bullets. Reference exact blockIds. Never rewrite the essay. Respond strictly in English.',
+        'Output ONLY strict JSON:',
         '{"overallSummary": string, "thesisClarity": "sharp"|"mixed"|"diffuse", "argumentSplits": [{"blockId":string,"section":string,"severity":"high"|"medium"|"low","issue":string,"suggestion":string}], "balanceIssues": [...], "unsupportedClaims": [...], "nextActions": string[]}',
       ].join('\n\n'),
     },
     {
       role: 'user',
       content: [
-        formatProofContext(options.title, options.markup),
+        formatProofContext(options.title, options.markup, undefined, 'en'),
         `\nNODE INVENTORY (${kindSummary}; total ${options.stats.totalChars} chars; hypotheses without local evidence: ${options.stats.unsupportedHypothesisIds.join(', ') || 'none'})`,
         `\nBRANCH WEIGHTS:\n${branchReport}`,
       ].join('\n'),

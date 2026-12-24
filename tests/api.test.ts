@@ -474,4 +474,250 @@ describe('Thinker Worker API & Soul Invariants', () => {
     expect(mock.dumpAllText()).not.toContain(normKey);
     expect(mock.dumpAllText()).not.toContain('sk-norm-');
   });
+  it('auto-detects Chinese article language even under English UI and repairs raw deepseek-flash CoT output', async () => {
+    const mock = createMockD1();
+    const seenChatBodies: string[] = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/models')) {
+        return new Response(
+          JSON.stringify({ object: 'list', data: [{ id: 'deepseek-flash' }, { id: 'deepseek-search' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/v1/web-search')) {
+        return new Response(
+          JSON.stringify({
+            model: 'deepseek-search',
+            sources: [
+              {
+                url: 'https://docs.example.cn/feishu-notion',
+                title: '飞书云文档与 Notion 定位分析',
+                snippet: '两者核心解决多人协作、权限管理与云端内容托管问题。',
+              },
+            ],
+            norm: { fee_nanos: 750_000 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/v1/chat/completions')) {
+        const rawBody = String(init?.body ?? '');
+        seenChatBodies.push(rawBody);
+        if (rawBody.includes('联网检索词规划器')) {
+          return new Response(
+            JSON.stringify({
+              model: 'deepseek-flash',
+              choices: [
+                {
+                  message: {
+                    content: '<think>先想两个中文检索词</think>{"queries":["飞书云文档 定位 协作","Notion 托管 协作"]}',
+                  },
+                },
+              ],
+              norm: { fee_nanos: 200_000 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (rawBody.includes('联网求证核验器')) {
+          // Simulate deepseek-flash leaking raw English CoT instead of JSON
+          return new Response(
+            JSON.stringify({
+              model: 'deepseek-flash',
+              choices: [
+                {
+                  message: {
+                    content:
+                      'We need to verify the claim: Notion/Feishu docs mainly solve cloud collaboration and hosting. Source 1: Feishu and Notion focus on collaboration...',
+                  },
+                },
+              ],
+              norm: { fee_nanos: 500_000 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (rawBody.includes('JSON 压缩提取器')) {
+          return new Response(
+            JSON.stringify({
+              model: 'deepseek-flash',
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      verdictSummary: '证据支持该判断：两者核心面向云端多人协作与文档托管，而非深度论证。',
+                      confidence: 'high',
+                      evidenceCards: [
+                        {
+                          verdict: 'supports',
+                          headline: '核心能力聚焦多人协作与权限托管',
+                          dataPoint: '支持实时协同、权限与知识库托管',
+                          analysis: '与节点论断一致。',
+                          sourceTitle: '飞书云文档与 Notion 定位分析',
+                          sourceUrl: 'https://docs.example.cn/feishu-notion',
+                        },
+                      ],
+                      blindSpots: ['缺少个人长文论证场景的对比数据'],
+                      followUpQuestions: ['协作文档的哪些设计会干扰深度思考？'],
+                      candidateSnippet: '飞书云文档与 Notion 的主战场是多人协作与云端托管。',
+                    }),
+                  },
+                },
+              ],
+              norm: { fee_nanos: 300_000 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const app = createApp({ fetcher: mockFetch });
+    const env: Env = { DB: mock.db };
+
+    const created = (await (
+      await app.request(
+        '/api/documents',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokenA}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: '思考工具与云文档的区别',
+            markup: {
+              schema: 'thinker-markup/v2',
+              blocks: [
+                {
+                  id: 'b_zh',
+                  kind: 'hypothesis',
+                  depth: 0,
+                  text: 'Notion / 飞书云文档主要要解决的是云文档协作，托管的问题，而不是深度思考的论证工具。',
+                  origin: 'human',
+                  updatedAt: '2026-12-24T00:00:00Z',
+                },
+              ],
+            },
+          }),
+        },
+        env,
+      )
+    ).json()) as { document: { id: string } };
+
+    // Send lang: 'en' (UI in English) — backend MUST detect Chinese from the article!
+    const res = await app.request(
+      '/api/ai/research',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'X-Norm-Api-Key': normKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          documentId: created.document.id,
+          blockId: 'b_zh',
+          model: 'deepseek-flash',
+          lang: 'en',
+        }),
+      },
+      env,
+    );
+
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      entry: { payload: { verdictSummary: string; evidenceCards: Array<{ sourceUrl: string }> } };
+    };
+    // Native Chinese prompts were used despite UI lang='en'
+    expect(seenChatBodies.some((b) => b.includes('联网求证核验器'))).toBe(true);
+    // Raw English CoT never leaked into verdictSummary or D1
+    expect(json.entry.payload.verdictSummary).toContain('证据支持该判断');
+    expect(json.entry.payload.verdictSummary).not.toContain('We need to verify');
+    expect(mock.dumpAllText()).not.toContain('We need to verify');
+    expect(json.entry.payload.evidenceCards).toHaveLength(1);
+  });
+
+  it('refuses to persist raw chain-of-thought when both primary and repair passes fail', async () => {
+    const mock = createMockD1();
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/models')) {
+        return new Response(JSON.stringify({ object: 'list', data: [{ id: 'deepseek-flash' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/v1/chat/completions')) {
+        return new Response(
+          JSON.stringify({
+            model: 'deepseek-flash',
+            choices: [
+              {
+                message: {
+                  content: 'We need to verify the claim: Source 1: ... Source 2: ... (truncated)',
+                },
+              },
+            ],
+            norm: { fee_nanos: 100_000 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const app = createApp({ fetcher: mockFetch });
+    const env: Env = { DB: mock.db };
+
+    const created = (await (
+      await app.request(
+        '/api/documents',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokenA}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: '测试防泄漏',
+            markup: {
+              schema: 'thinker-markup/v2',
+              blocks: [
+                {
+                  id: 'b_1',
+                  kind: 'hypothesis',
+                  depth: 0,
+                  text: '这是一个中文命题。',
+                  origin: 'human',
+                  updatedAt: '2026-12-24T00:00:00Z',
+                },
+              ],
+            },
+          }),
+        },
+        env,
+      )
+    ).json()) as { document: { id: string } };
+
+    const res = await app.request(
+      '/api/ai/research',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'X-Norm-Api-Key': normKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          documentId: created.document.id,
+          blockId: 'b_1',
+          model: 'deepseek-flash',
+          lang: 'zh',
+        }),
+      },
+      env,
+    );
+
+    expect(res.status).toBe(502);
+    expect(mock.dumpAllText()).not.toContain('We need to verify');
+  });
+
 });
