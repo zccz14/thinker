@@ -18,6 +18,11 @@ export type BlockDepth = 0 | 1 | 2;
 export type BlockOrigin = 'human' | 'ai_adopted' | 'human_edited_ai';
 export type WorkbenchKind = 'research' | 'deduction' | 'dialogue';
 
+export const MAX_TITLE_CHARS = 200;
+export const MAX_SUBTITLE_CHARS = 500;
+export const MAX_BLOCKS = 600;
+export const MAX_BLOCK_CHARS = 20_000;
+
 export interface Citation {
   title: string;
   url: string;
@@ -90,6 +95,25 @@ const VALID_KINDS = new Set<BlockKind>(BLOCK_KINDS);
 const VALID_ORIGINS = new Set<BlockOrigin>(['human', 'ai_adopted', 'human_edited_ai']);
 const VALID_WORKBENCH_KINDS = new Set<WorkbenchKind>(['research', 'deduction', 'dialogue']);
 
+/**
+ * Validate and normalize an external citation URL.
+ * Accepts strictly absolute http:// or https:// URLs without control characters.
+ */
+export function sanitizeHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) return null;
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export function normalizeTextForDiff(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
@@ -133,8 +157,8 @@ function mapLegacyV1Kind(raw: unknown): BlockKind {
 }
 
 /**
- * Upgrades legacy thinker-markup/v1 rows stored in D1 to v2 on read.
- * All writes strictly require thinker-markup/v2.
+ * Upgrades legacy thinker-markup/v1 rows stored in D1 to v2 on read,
+ * filtering any unsafe legacy citation URLs rather than failing read.
  */
 export function upgradeStoredMarkup(raw: unknown): ThinkerMarkupV2 {
   if (
@@ -154,12 +178,17 @@ export function upgradeStoredMarkup(raw: unknown): ThinkerMarkupV2 {
           }))
         : [],
     };
-    return parseMarkup(converted);
+    return parseMarkup(converted, { strictUrls: false });
   }
-  return parseMarkup(raw);
+  return parseMarkup(raw, { strictUrls: false });
 }
 
-export function parseMarkup(input: unknown): ThinkerMarkupV2 {
+export function parseMarkup(
+  input: unknown,
+  options: { strictUrls?: boolean } = {},
+): ThinkerMarkupV2 {
+  const strictUrls = options.strictUrls !== false;
+
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     fail(400, 'invalid_markup', 'Markup must be a ThinkerMarkupV2 object');
   }
@@ -170,8 +199,8 @@ export function parseMarkup(input: unknown): ThinkerMarkupV2 {
   if (!Array.isArray(obj.blocks)) {
     fail(400, 'invalid_markup_blocks', 'Markup blocks must be an array');
   }
-  if (obj.blocks.length > 600) {
-    fail(400, 'too_many_blocks', 'A single proof may contain at most 600 logical nodes in V1');
+  if (obj.blocks.length > MAX_BLOCKS) {
+    fail(400, 'too_many_blocks', `A single proof may contain at most ${MAX_BLOCKS} logical nodes in V1`);
   }
 
   const seenIds = new Set<string>();
@@ -201,8 +230,8 @@ export function parseMarkup(input: unknown): ThinkerMarkupV2 {
     const depth = clampDepth(b.depth);
 
     const text = typeof b.text === 'string' ? b.text : '';
-    if (text.length > 20_000) {
-      fail(400, 'block_too_long', 'A single logical node cannot exceed 20,000 characters');
+    if (text.length > MAX_BLOCK_CHARS) {
+      fail(400, 'block_too_long', `A single logical node cannot exceed ${MAX_BLOCK_CHARS} characters`);
     }
 
     let origin = b.origin as BlockOrigin;
@@ -223,24 +252,44 @@ export function parseMarkup(input: unknown): ThinkerMarkupV2 {
       }
       const adoptedAt =
         typeof meta.adoptedAt === 'string' && meta.adoptedAt.trim() ? meta.adoptedAt : nowIso;
-      const sources: Citation[] | undefined = Array.isArray(meta.sources)
-        ? meta.sources
-            .filter(
-              (s): s is Record<string, unknown> =>
-                Boolean(s && typeof s === 'object' && typeof (s as Record<string, unknown>).url === 'string'),
-            )
-            .slice(0, 12)
-            .map((s) => ({
-              title: typeof s.title === 'string' ? s.title.slice(0, 240) : String(s.url),
-              url: String(s.url).slice(0, 1024),
-              ...(typeof s.snippet === 'string' ? { snippet: s.snippet.slice(0, 500) } : {}),
-            }))
-        : undefined;
+
+      let sources: Citation[] | undefined;
+      if (Array.isArray(meta.sources)) {
+        const cleanedSources: Citation[] = [];
+        for (const rawSource of meta.sources.slice(0, 12)) {
+          if (!rawSource || typeof rawSource !== 'object' || Array.isArray(rawSource)) {
+            if (strictUrls) fail(400, 'invalid_citation', 'Each citation must be an object');
+            continue;
+          }
+          const s = rawSource as Record<string, unknown>;
+          const safeUrl = sanitizeHttpUrl(s.url);
+          if (!safeUrl) {
+            if (strictUrls) {
+              fail(
+                400,
+                'invalid_citation_url',
+                'Citation URLs must be valid absolute http:// or https:// URLs',
+              );
+            }
+            continue;
+          }
+          cleanedSources.push({
+            title:
+              typeof s.title === 'string' && s.title.trim()
+                ? s.title.trim().slice(0, 240)
+                : safeUrl,
+            url: safeUrl,
+            ...(typeof s.snippet === 'string' ? { snippet: s.snippet.slice(0, 500) } : {}),
+          });
+        }
+        if (cleanedSources.length > 0) sources = cleanedSources;
+      }
+
       aiSource = {
-        originalText: originalText.slice(0, 20_000),
+        originalText: originalText.slice(0, MAX_BLOCK_CHARS),
         workbenchKind,
         adoptedAt,
-        ...(sources && sources.length > 0 ? { sources } : {}),
+        ...(sources ? { sources } : {}),
       };
     }
 
@@ -277,7 +326,7 @@ export function parseMarkup(input: unknown): ThinkerMarkupV2 {
 
 /**
  * Renders thinker-markup/v2 proof nodes into clean, plain Markdown.
- * Strips all internal human/AI provenance metadata; collects verified evidence URLs
+ * Strips all internal human/AI provenance metadata; collects verified http(s) URLs
  * into a clean reference list and keeps unresolved open problems explicit.
  */
 export function exportCleanMarkdown(
@@ -297,7 +346,7 @@ export function exportCleanMarkdown(
     if (!sources || sources.length === 0) return '';
     const refs: string[] = [];
     for (const s of sources) {
-      const url = s.url.trim();
+      const url = sanitizeHttpUrl(s.url);
       if (!url) continue;
       let existing = citations.get(url);
       if (!existing) {
@@ -306,7 +355,8 @@ export function exportCleanMarkdown(
       }
       refs.push(`[${existing.index}]`);
     }
-    return refs.length > 0 ? ` ${refs.join('')}` : '';
+    // Space-separated references prevent `[1][2]` from being parsed as a single Markdown link
+    return refs.length > 0 ? ` ${refs.join(' ')}` : '';
   };
 
   for (const block of markup.blocks) {
@@ -318,9 +368,9 @@ export function exportCleanMarkdown(
     switch (block.kind) {
       case 'question':
         if (block.depth === 0) {
-          lines.push(`## ${body}`, '');
+          lines.push(`## ${body}${citeSuffix}`, '');
         } else {
-          lines.push(`${indent}- **Q:** ${body}`, '');
+          lines.push(`${indent}- **Q:** ${body}${citeSuffix}`, '');
         }
         break;
       case 'hypothesis':
@@ -332,9 +382,9 @@ export function exportCleanMarkdown(
         break;
       case 'breakdown':
         if (block.depth === 0) {
-          lines.push(`### ${body}`, '');
+          lines.push(`### ${body}${citeSuffix}`, '');
         } else {
-          lines.push(`${indent}- ${body}`, '');
+          lines.push(`${indent}- ${body}${citeSuffix}`, '');
         }
         break;
       case 'explanation':
@@ -352,7 +402,7 @@ export function exportCleanMarkdown(
         }
         break;
       case 'open':
-        lines.push(`${indent}> [Open] ${body}`, '');
+        lines.push(`${indent}> [Open] ${body}${citeSuffix}`, '');
         break;
     }
   }
@@ -410,14 +460,19 @@ export function computeDocumentStats(markup: ThinkerMarkupV2): DocumentStats {
     else if (block.origin === 'human_edited_ai') editedAiChars += chars;
     else aiChars += chars;
 
-    // Check whether a hypothesis has at least one following evidence block before the next root question/hypothesis
+    // A hypothesis is supported only by evidence inside its own logical scope,
+    // stopping at the next peer/outer branch boundary (question, hypothesis, breakdown, open).
     if (block.kind === 'hypothesis' && chars > 0) {
       let hasEvidence = false;
       for (let j = i + 1; j < markup.blocks.length; j += 1) {
         const next = markup.blocks[j];
-        if (next.depth <= block.depth && (next.kind === 'question' || next.kind === 'hypothesis')) {
-          break;
-        }
+        const endsScope =
+          next.depth <= block.depth &&
+          (next.kind === 'question' ||
+            next.kind === 'hypothesis' ||
+            next.kind === 'breakdown' ||
+            next.kind === 'open');
+        if (endsScope) break;
         if (next.kind === 'evidence' && next.text.trim().length > 0) {
           hasEvidence = true;
           break;

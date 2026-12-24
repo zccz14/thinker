@@ -1,188 +1,22 @@
+import { createSqliteD1 } from './sqlite-d1';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/index';
 import type { Env } from '../src/env';
 import { extractResponsesOutputText } from '../src/norm';
 
 function createMockD1(): { db: D1Database; dumpAllText: () => string } {
-  const docs = new Map<string, Record<string, unknown>>();
-  const workbench = new Map<string, Record<string, unknown>>();
-  const styles = new Map<string, Record<string, unknown>>();
-
-  const execQuery = (sql: string, args: unknown[]) => {
-    const s = sql.replace(/\s+/g, ' ').trim();
-
-    if (s.startsWith('SELECT id, title, subtitle, markup_json, revision, created_at, updated_at FROM documents WHERE workspace_hash = ? ORDER BY')) {
-      const [ws] = args;
-      const results = [...docs.values()]
-        .filter((d) => d.workspace_hash === ws)
-        .sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
-      return { results, meta: { changes: 0 } };
-    }
-
-    if (s.startsWith('SELECT id, title, subtitle, markup_json, revision, created_at, updated_at FROM documents WHERE workspace_hash = ? AND id = ?')) {
-      const [ws, id] = args;
-      const row = docs.get(String(id));
-      const results = row && row.workspace_hash === ws ? [row] : [];
-      return { results, meta: { changes: 0 } };
-    }
-
-    if (s.startsWith('INSERT INTO documents')) {
-      const [id, workspace_hash, title, subtitle, markup_json, created_at, updated_at] = args;
-      docs.set(String(id), {
-        id,
-        workspace_hash,
-        title,
-        subtitle,
-        markup_json,
-        revision: 1,
-        created_at,
-        updated_at,
-      });
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    if (s.startsWith('UPDATE documents SET title = ?') && s.includes('AND revision = ?')) {
-      const [title, subtitle, markup_json, updated_at, ws, id, expectedRev] = args;
-      const row = docs.get(String(id));
-      if (!row || row.workspace_hash !== ws || row.revision !== expectedRev) {
-        return { results: [], meta: { changes: 0 } };
-      }
-      docs.set(String(id), {
-        ...row,
-        title,
-        subtitle,
-        markup_json,
-        revision: Number(row.revision) + 1,
-        updated_at,
-      });
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    if (s.startsWith('UPDATE documents SET title = ?')) {
-      const [title, subtitle, markup_json, updated_at, ws, id] = args;
-      const row = docs.get(String(id));
-      if (!row || row.workspace_hash !== ws) return { results: [], meta: { changes: 0 } };
-      docs.set(String(id), {
-        ...row,
-        title,
-        subtitle,
-        markup_json,
-        revision: Number(row.revision) + 1,
-        updated_at,
-      });
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    if (s.startsWith('DELETE FROM documents')) {
-      const [ws, id] = args;
-      const row = docs.get(String(id));
-      if (!row || row.workspace_hash !== ws) return { results: [], meta: { changes: 0 } };
-      docs.delete(String(id));
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    if (s.startsWith('DELETE FROM workbench_entries')) {
-      const [ws, docId] = args;
-      let changes = 0;
-      for (const [k, v] of workbench.entries()) {
-        if (v.workspace_hash === ws && v.document_id === docId) {
-          workbench.delete(k);
-          changes += 1;
-        }
-      }
-      return { results: [], meta: { changes } };
-    }
-
-    if (s.startsWith('INSERT INTO style_samples')) {
-      const [id, workspace_hash, document_id, block_id, ai_text, human_text, created_at, updated_at] = args;
-      const key = `${workspace_hash}:${document_id}:${block_id}`;
-      const prev = styles.get(key);
-      styles.set(key, {
-        id: prev ? prev.id : id,
-        workspace_hash,
-        document_id,
-        block_id,
-        ai_text,
-        human_text,
-        pinned: prev ? prev.pinned : 0,
-        created_at: prev ? prev.created_at : created_at,
-        updated_at,
-      });
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    if (s.startsWith('SELECT id, document_id, block_id, ai_text, human_text, pinned, created_at, updated_at FROM style_samples')) {
-      const [ws, limit] = args;
-      const results = [...styles.values()]
-        .filter((r) => r.workspace_hash === ws)
-        .sort((a, b) => Number(b.pinned) - Number(a.pinned) || Number(b.updated_at) - Number(a.updated_at))
-        .slice(0, Number(limit));
-      return { results, meta: { changes: 0 } };
-    }
-
-    if (s.startsWith('INSERT INTO workbench_entries')) {
-      const [id, workspace_hash, document_id, block_id, kind, prompt, payload_json, model, cost_nanos, created_at] = args;
-      workbench.set(String(id), {
-        id,
-        workspace_hash,
-        document_id,
-        block_id,
-        kind,
-        prompt,
-        payload_json,
-        model,
-        cost_nanos,
-        created_at,
-      });
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    if (s.startsWith('SELECT id, document_id, block_id, kind, prompt, payload_json, model, cost_nanos, created_at FROM workbench_entries')) {
-      const [ws, docId, blockId] = args;
-      const results = [...workbench.values()]
-        .filter((w) => w.workspace_hash === ws && w.document_id === docId && (!blockId || w.block_id === blockId))
-        .sort((a, b) => Number(b.created_at) - Number(a.created_at));
-      return { results, meta: { changes: 0 } };
-    }
-
-    throw new Error(`Unhandled mock SQL: ${s}`);
-  };
-
-  const db = {
-    prepare(sql: string) {
-      let bound: unknown[] = [];
-      const stmt = {
-        bind(...args: unknown[]) {
-          bound = args;
-          return stmt;
-        },
-        async all() {
-          return execQuery(sql, bound);
-        },
-        async first() {
-          const { results } = execQuery(sql, bound);
-          return results[0] ?? null;
-        },
-        async run() {
-          return execQuery(sql, bound);
-        },
-      };
-      return stmt;
-    },
-  } as unknown as D1Database;
-
+  const { db, raw } = createSqliteD1();
   return {
     db,
     dumpAllText: () =>
       JSON.stringify({
-        docs: [...docs.values()],
-        workbench: [...workbench.values()],
-        styles: [...styles.values()],
+        docs: raw.prepare('SELECT * FROM documents').all(),
+        workbench: raw.prepare('SELECT * FROM workbench_entries').all(),
+        styles: raw.prepare('SELECT * FROM style_samples').all(),
       }),
   };
 }
 
-/** Build a native OpenAI Responses API SSE stream (including a reasoning item to test strict isolation). */
 function makeResponsesSse(options: {
   model: string;
   text: string;
@@ -777,4 +611,278 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
     expect(res.status).toBe(502);
     expect(mock.dumpAllText()).not.toContain('We need to verify');
   });
+
+  it('enforces mandatory expectedRevision and rejects oversized title/subtitle without silent truncation', async () => {
+    const { db } = createMockD1();
+    const env = { DB: db, ASSETS: {} as Fetcher } as Env;
+    const app = createApp();
+    const token = 'tk_strict_validation_workspace_1234567890';
+
+    const badTitleRes = await app.fetch(
+      new Request('https://thinker.test/api/documents', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'x'.repeat(201),
+          subtitle: '',
+          markup: {
+            schema: 'thinker-markup/v2',
+            blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Test?', origin: 'human', updatedAt: new Date().toISOString() }],
+          },
+        }),
+      }),
+      env,
+    );
+    expect(badTitleRes.status).toBe(400);
+
+    const createdRes = await app.fetch(
+      new Request('https://thinker.test/api/documents', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Strict CAS',
+          subtitle: 'Scope',
+          markup: {
+            schema: 'thinker-markup/v2',
+            blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Valid?', origin: 'human', updatedAt: new Date().toISOString() }],
+          },
+        }),
+      }),
+      env,
+    );
+    expect(createdRes.status).toBe(201);
+    const { document: doc } = (await createdRes.json()) as { document: { id: string; revision: number } };
+
+    // PUT without expectedRevision MUST fail 400
+    const noRevRes = await app.fetch(
+      new Request(`https://thinker.test/api/documents/${doc.id}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'No rev',
+          subtitle: '',
+          markup: {
+            schema: 'thinker-markup/v2',
+            blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Updated', origin: 'human', updatedAt: new Date().toISOString() }],
+          },
+        }),
+      }),
+      env,
+    );
+    expect(noRevRes.status).toBe(400);
+
+    // Oversized subtitle rejected with 400
+    const badSubRes = await app.fetch(
+      new Request(`https://thinker.test/api/documents/${doc.id}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Strict CAS',
+          subtitle: 's'.repeat(501),
+          expectedRevision: 1,
+          markup: {
+            schema: 'thinker-markup/v2',
+            blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Valid?', origin: 'human', updatedAt: new Date().toISOString() }],
+          },
+        }),
+      }),
+      env,
+    );
+    expect(badSubRes.status).toBe(400);
+  });
+
+  it('redacts Norm upstream secrets, rejects incomplete SSE, marks zero-source research offline, strips <think> inside JSON, and enforces unique branch IDs', async () => {
+    const { db } = createMockD1();
+    const env = { DB: db, ASSETS: {} as Fetcher } as Env;
+    const token = 'tk_hardening_workspace_12345678901234567890';
+    const secretKey = 'sk-norm-supersecret-leak-check-999999';
+
+    // 1. Upstream error containing sk-norm key must NEVER echo key back
+    const leakApp = createApp({
+      fetcher: async () =>
+        new Response(JSON.stringify({ error: { message: `Invalid key ${secretKey} on upstream` } }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    const leakRes = await leakApp.fetch(
+      new Request('https://thinker.test/api/norm/models', {
+        headers: { 'X-Norm-Api-Key': secretKey },
+      }),
+      env,
+    );
+    expect(leakRes.status).toBe(401);
+    const leakBody = await leakRes.text();
+    expect(leakBody).not.toContain(secretKey);
+
+    // Create a document with subtitle for AI tests
+    const docRes = await leakApp.fetch(
+      new Request('https://thinker.test/api/documents', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Rate Limit Proof',
+          subtitle: 'Boundary: edge serverless workers only',
+          markup: {
+            schema: 'thinker-markup/v2',
+            blocks: [
+              {
+                id: 'b_q',
+                kind: 'question',
+                depth: 0,
+                text: 'Why do serverless rate limiters drift under burst traffic?',
+                origin: 'human',
+                updatedAt: new Date().toISOString(),
+              },
+            ],
+          },
+        }),
+      }),
+      env,
+    );
+    const { document: doc } = (await docRes.json()) as { document: { id: string } };
+
+    // 2. Incomplete SSE stream without response.completed MUST fail 502
+    const sseIncompleteApp = createApp({
+      fetcher: async () => {
+        const sse =
+          'event: response.output_text.delta\n' +
+          'data: {"type":"response.output_text.delta","delta":"{\"coreTension\":\"partial"}\n\n' +
+          'event: response.incomplete\n' +
+          'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}\n\n';
+        return new Response(sse, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      },
+    });
+    const incRes = await sseIncompleteApp.fetch(
+      new Request('https://thinker.test/api/ai/deduce', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Norm-Api-Key': secretKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          documentId: doc.id,
+          blockId: 'b_q',
+          model: 'gpt-5.2',
+          lang: 'en',
+        }),
+      }),
+      env,
+    );
+    expect(incRes.status).toBe(502);
+
+    // 3. Deduction: duplicate branch IDs normalized to br_1/br_2, <think> stripped inside JSON, subtitle forwarded
+    let capturedBody = '';
+    const deduceApp = createApp({
+      fetcher: async (_input, init) => {
+        capturedBody = typeof init?.body === 'string' ? init.body : '';
+        const payload = {
+          coreTension: '<think>secret chain</think>Consistency vs latency',
+          framingNote: 'Split by coordination layer',
+          branches: [
+            { id: 'dup', axis: 'State', title: 'Local memory', hypothesis: '<think>hmm</think>Per-isolate counters drift.', reasoningChain: ['Step 1'], assumptions: [], blindSpot: 'Reset on cold start', falsificationTest: 'Measure burst', candidateSnippet: 'Per-isolate counters drift under burst.' },
+            { id: 'dup', axis: 'Network', title: 'Central store', hypothesis: 'Central locks add RTT.', reasoningChain: ['Step 2'], assumptions: [], blindSpot: 'Tail latency', falsificationTest: 'Measure p99', candidateSnippet: 'Central locks add RTT.' },
+          ],
+          missingVariables: [],
+        };
+        return makeResponsesSse({ model: 'gpt-5.2', text: JSON.stringify(payload), feeNanos: 1200 });
+      },
+    });
+    const dedRes = await deduceApp.fetch(
+      new Request('https://thinker.test/api/ai/deduce', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Norm-Api-Key': secretKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          documentId: doc.id,
+          blockId: 'b_q',
+          model: 'gpt-5.2',
+          lang: 'en',
+        }),
+      }),
+      env,
+    );
+    expect(dedRes.status).toBe(200);
+    expect(capturedBody).toContain('Boundary: edge serverless workers only');
+    const dedJson = (await dedRes.json()) as {
+      entry: { blockTextHash: string; payload: { coreTension: string; branches: Array<{ id: string; hypothesis: string }> } };
+    };
+    expect(dedJson.entry.blockTextHash).toMatch(/^h_[0-9a-f]{8}_\d+$/);
+    expect(dedJson.entry.payload.coreTension).toBe('Consistency vs latency');
+    expect(dedJson.entry.payload.branches.map((b) => b.id)).toEqual(['br_1', 'br_2']);
+    expect(dedJson.entry.payload.branches[0].hypothesis).not.toContain('<think>');
+
+    // 4. Research with zero live sources MUST mark offlineAnalysis=true and strip fabricated cards & candidateSnippet
+    const offlineResearchApp = createApp({
+      fetcher: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/v1/models')) {
+          return new Response(JSON.stringify({ data: [{ id: 'gpt-5.2' }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const fakeOutput = {
+          queries: ['serverless rate limiter drift'],
+          verdictSummary: 'Offline falsification note: check burst benchmarks.',
+          confidence: 'high',
+          evidenceCards: [
+            {
+              verdict: 'supports',
+              headline: 'Fabricated',
+              dataPoint: '99%',
+              analysis: 'Made up',
+              adoptText: 'Made up',
+              sourceTitle: 'Fake',
+              sourceUrl: 'javascript:alert(1)',
+            },
+          ],
+          blindSpots: ['No live benchmark yet'],
+          followUpQuestions: ['What is p99?'],
+          candidateSnippet: 'Should never be adoptable when offline',
+        };
+        return makeResponsesSse({ model: 'gpt-5.2', text: JSON.stringify(fakeOutput), feeNanos: 900 });
+      },
+    });
+    const offRes = await offlineResearchApp.fetch(
+      new Request('https://thinker.test/api/ai/research', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Norm-Api-Key': secretKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          documentId: doc.id,
+          blockId: 'b_q',
+          model: 'gpt-5.2',
+          lang: 'en',
+        }),
+      }),
+      env,
+    );
+    expect(offRes.status).toBe(200);
+    const offJson = (await offRes.json()) as {
+      entry: {
+        payload: {
+          offlineAnalysis?: boolean;
+          confidence: string;
+          evidenceCards: unknown[];
+          candidateSnippet: string;
+        };
+      };
+    };
+    expect(offJson.entry.payload.offlineAnalysis).toBe(true);
+    expect(offJson.entry.payload.confidence).toBe('low');
+    expect(offJson.entry.payload.evidenceCards).toEqual([]);
+    expect(offJson.entry.payload.candidateSnippet).toBe('');
+  });
+
 });

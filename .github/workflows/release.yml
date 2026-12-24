@@ -18,7 +18,7 @@ jobs:
   release:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     steps:
       - name: Require Cloudflare credentials
@@ -44,6 +44,13 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Run full verification gate on manual dispatch
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/zccz14/sutra/main/scripts/install.sh | SUTRA_INSTALL_DIR="$HOME/.local/bin" sh
+          "$HOME/.local/bin/sutra" check
+          pnpm typecheck
+          pnpm test
       - name: Apply D1 migrations
         run: pnpm db:migrate
         env:
@@ -79,7 +86,11 @@ jobs:
           test "$verify_source" = "$ATTEST_SOURCE_SHA256"
           test "$verify_assets" = "$ATTEST_ASSETS_SHA256"
           pnpm exec cf deploy --prebuilt --force
-      - name: Smoke test & verify live attestation
+      - name: Smoke test & verify live attestation (commit + source + assets)
+        env:
+          EXPECTED_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+          BUILT_SOURCE: ${{ steps.attest.outputs.source_sha256 }}
+          BUILT_ASSETS: ${{ steps.attest.outputs.assets_sha256 }}
         run: |
           set -euo pipefail
           base=https://thinker.ntnl.io
@@ -90,14 +101,13 @@ jobs:
             *'"service":"thinker"'*) echo "Health OK: $health" ;;
             *) echo "::error::Bad health: $health"; exit 1 ;;
           esac
-          built_source='${{ steps.attest.outputs.source_sha256 }}'
-          built_assets='${{ steps.attest.outputs.assets_sha256 }}'
           for attempt in $(seq 1 18); do
             body=$(curl -sS --max-time 20 -H 'Cache-Control: no-cache' "$base/api/attestation?t=$(date +%s%N)")
-            live_source=$(printf '%s' "$body" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).source_sha256)}catch{console.log("")}})')
-            live_assets=$(printf '%s' "$body" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).assets_sha256)}catch{console.log("")}})')
-            if [ "$live_source" = "$built_source" ] && [ "$live_assets" = "$built_assets" ]; then
-              echo "Attestation verified on attempt $attempt"
+            live_commit=$(printf '%s' "$body" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).commit||"")}catch{console.log("")}})')
+            live_source=$(printf '%s' "$body" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).source_sha256||"")}catch{console.log("")}})')
+            live_assets=$(printf '%s' "$body" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).assets_sha256||"")}catch{console.log("")}})')
+            if [ "$live_commit" = "$EXPECTED_COMMIT" ] && [ "$live_source" = "$BUILT_SOURCE" ] && [ "$live_assets" = "$BUILT_ASSETS" ]; then
+              echo "Attestation verified (commit + source_sha256 + assets_sha256) on attempt $attempt"
               exit 0
             fi
             sleep 5

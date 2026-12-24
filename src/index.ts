@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { DEFAULT_NORM_BASE_URL, SERVICE_NAME, SERVICE_VERSION, type Env } from './env';
-import { HttpError } from './http';
+import { HttpError, redactSecrets } from './http';
 import { createAiRoutes, type AiRouteOptions } from './routes/ai';
 import { documentRoutes } from './routes/documents';
 
@@ -12,10 +12,10 @@ export function createApp(options: AiRouteOptions = {}) {
       return c.json(
         {
           error: err.code,
-          message: err.message,
+          message: redactSecrets(err.message),
           ...(err.details !== undefined ? { details: err.details } : {}),
         },
-        err.status as 400 | 401 | 402 | 403 | 404 | 409 | 413 | 429 | 502 | 503,
+        err.status as 400 | 401 | 402 | 403 | 404 | 409 | 413 | 429 | 502 | 503 | 504,
       );
     }
     return c.json({ error: 'internal_error', message: 'Unexpected server error' }, 500);
@@ -47,7 +47,7 @@ export function createApp(options: AiRouteOptions = {}) {
       built_at: c.env.ATTEST_BUILT_AT || '',
       run_url: c.env.ATTEST_RUN_URL || '',
       policy: {
-        norm_keys: 'memory-only-never-persisted',
+        norm_keys: 'memory-only-by-default-never-persisted-to-d1',
         markup: 'thinker-markup-v2-proof',
         isolation: 'workspace-hash-scoped',
       },

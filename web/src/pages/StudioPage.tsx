@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   Compass,
   Download,
   Keyboard,
@@ -27,6 +28,7 @@ import {
   runResearchApi,
   saveDocumentApi,
   toggleStyleSamplePinApi,
+  type DocumentSummary,
   type WorkbenchEntryRecord,
 } from '../lib/api';
 import { useI18n } from '../lib/i18n';
@@ -43,6 +45,12 @@ import {
   type ThinkerMarkupV2,
   type WorkbenchKind,
 } from '../lib/markup';
+import {
+  createEditorSession,
+  DocumentSaveCoordinator,
+  isSameSessionTarget,
+  type EditorSession,
+} from '../lib/session';
 import { loadLocalConfig, saveLocalConfig, type ThinkerLocalConfig } from '../lib/workspace';
 import { EssayCanvas } from '../components/EssayCanvas';
 import { ExportDialog } from '../components/ExportDialog';
@@ -74,6 +82,11 @@ function resolveAdoptedDepth(parent: ThinkerBlock | null, targetKind: BlockKind)
   return parentDepth;
 }
 
+const FALLBACK_MARKUP: ThinkerMarkupV2 = {
+  schema: 'thinker-markup/v2',
+  blocks: [createHumanBlock('question', '', 0)],
+};
+
 export function StudioPage({
   dark,
   onToggleTheme,
@@ -84,17 +97,22 @@ export function StudioPage({
   const { lang, setLang, t } = useI18n();
   const queryClient = useQueryClient();
 
-  const [config, setConfig] = useState<ThinkerLocalConfig>(() => loadLocalConfig());
+  const initialBoot = useMemo(() => loadLocalConfig(), []);
+  const [config, setConfig] = useState<ThinkerLocalConfig>(initialBoot.config);
+  const [storageWarning, setStorageWarning] = useState<boolean>(initialBoot.storageWarning);
+
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
-  const [title, setTitle] = useState('');
-  const [subtitle, setSubtitle] = useState('');
-  const [markup, setMarkup] = useState<ThinkerMarkupV2>({
-    schema: 'thinker-markup/v2',
-    blocks: [createHumanBlock('question', '', 0)],
-  });
-  const [revision, setRevision] = useState<number>(1);
-  const [dirty, setDirty] = useState(false);
-  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [session, setSession] = useState<EditorSession | null>(null);
+  const [offlineDraft, setOfflineDraft] = useState<{
+    title: string;
+    subtitle: string;
+    markup: ThinkerMarkupV2;
+  }>({ title: '', subtitle: '', markup: FALLBACK_MARKUP });
+
+  const [extraDocuments, setExtraDocuments] = useState<DocumentSummary[]>([]);
+  const [extraNextCursor, setExtraNextCursor] = useState<string | null>(null);
+  const [hasLoadedExtra, setHasLoadedExtra] = useState(false);
+  const [loadingMoreDocs, setLoadingMoreDocs] = useState(false);
 
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
   const [highlightedBlockIds, setHighlightedBlockIds] = useState<Set<string>>(() => new Set());
@@ -110,14 +128,66 @@ export function StudioPage({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [conflictOpen, setConflictOpen] = useState(false);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
 
-  const bootstrappedRef = useRef(false);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bootstrappedWorkspaceRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aiBusyRef = useRef<WorkbenchTab | null>(null);
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const untitledRef = useRef(t('untitledEssay'));
+  untitledRef.current = t('untitledEssay');
+
+  useEffect(() => {
+    if (initialBoot.legacyKeyScrubbed) {
+      toast.info(t('legacyKeyScrubbed'));
+    }
+    if (initialBoot.storageWarning) {
+      toast.warning(t('storageUnavailableWarning'));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const coordinatorRef = useRef<DocumentSaveCoordinator | null>(null);
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = new DocumentSaveCoordinator({
+      debounceMs: 850,
+      saveFn: (req) =>
+        saveDocumentApi(req.workspaceToken, req.documentId, {
+          title: req.title.trim() || untitledRef.current,
+          subtitle: req.subtitle,
+          markup: req.markup,
+          expectedRevision: req.expectedRevision,
+        }),
+      onSessionChange: (next) => {
+        setSession(next);
+        if (next?.saveStatus === 'conflict') {
+          setConflictOpen(true);
+        }
+      },
+      onPersisted: (_res, persistedSession) => {
+        void queryClient.invalidateQueries({
+          queryKey: ['documents', persistedSession.workspaceToken],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ['style-samples', persistedSession.workspaceToken],
+        });
+      },
+    });
+  }
+  const coordinator = coordinatorRef.current;
+
+  useEffect(() => {
+    return () => {
+      coordinator.clearDebounce();
+      loadAbortRef.current?.abort();
+    };
+  }, [coordinator]);
 
   const docsQuery = useQuery({
     queryKey: ['documents', config.workspaceToken],
-    queryFn: () => listDocumentsApi(config.workspaceToken),
+    queryFn: ({ signal }) => listDocumentsApi(config.workspaceToken, { limit: 50, signal }),
   });
 
   const styleQuery = useQuery({
@@ -125,56 +195,145 @@ export function StudioPage({
     queryFn: () => listStyleSamplesApi(config.workspaceToken),
   });
 
-  const docQuery = useQuery({
-    queryKey: ['document', config.workspaceToken, activeDocId],
-    queryFn: () => getDocumentApi(config.workspaceToken, activeDocId!),
-    enabled: Boolean(activeDocId),
-  });
+  useEffect(() => {
+    setExtraDocuments([]);
+    setExtraNextCursor(null);
+    setHasLoadedExtra(false);
+  }, [config.workspaceToken, docsQuery.dataUpdatedAt]);
+
+  const documents = useMemo(() => {
+    const base = docsQuery.data?.items ?? [];
+    if (extraDocuments.length === 0) return base;
+    const seen = new Set(base.map((d) => d.id));
+    const merged = [...base];
+    for (const d of extraDocuments) {
+      if (!seen.has(d.id)) {
+        seen.add(d.id);
+        merged.push(d);
+      }
+    }
+    return merged;
+  }, [docsQuery.data?.items, extraDocuments]);
+
+  const activeNextCursor = hasLoadedExtra ? extraNextCursor : (docsQuery.data?.nextCursor ?? null);
+
+  const handleLoadMoreDocuments = useCallback(async () => {
+    if (!activeNextCursor || loadingMoreDocs) return;
+    setLoadingMoreDocs(true);
+    try {
+      const page = await listDocumentsApi(config.workspaceToken, {
+        limit: 50,
+        cursor: activeNextCursor,
+      });
+      setExtraDocuments((prev) => [...prev, ...page.items]);
+      setExtraNextCursor(page.nextCursor);
+      setHasLoadedExtra(true);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : (err as Error).message);
+    } finally {
+      setLoadingMoreDocs(false);
+    }
+  }, [activeNextCursor, config.workspaceToken, loadingMoreDocs]);
+
+  const loadDocumentIntoSession = useCallback(
+    async (workspaceToken: string, docId: string) => {
+      loadAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      loadAbortRef.current = ctrl;
+      const seq = ++loadSeqRef.current;
+
+      try {
+        const data = await getDocumentApi(workspaceToken, docId, ctrl.signal);
+        if (seq !== loadSeqRef.current) return;
+
+        const normalizedDoc = {
+          ...data.document,
+          markup:
+            data.document.markup.blocks.length > 0
+              ? data.document.markup
+              : {
+                  schema: 'thinker-markup/v2' as const,
+                  blocks: [createHumanBlock('question', '', 0)],
+                },
+        };
+
+        coordinator.setSession(createEditorSession(workspaceToken, normalizedDoc));
+        setWorkbenchEntries(data.workbench);
+        setConflictOpen(false);
+        setFocusedBlockId((prev) =>
+          prev && normalizedDoc.markup.blocks.some((b) => b.id === prev)
+            ? prev
+            : (normalizedDoc.markup.blocks[0]?.id ?? null),
+        );
+      } catch (err) {
+        if ((err as Error).name === 'AbortError' || seq !== loadSeqRef.current) return;
+        toast.error(err instanceof ApiError ? err.message : (err as Error).message);
+      }
+    },
+    [coordinator],
+  );
 
   useEffect(() => {
-    if (!docsQuery.data || bootstrappedRef.current) return;
+    if (!docsQuery.data) return;
+    if (bootstrappedWorkspaceRef.current === config.workspaceToken) return;
     const items = docsQuery.data.items;
     if (items.length > 0) {
-      bootstrappedRef.current = true;
-      setActiveDocId((curr) => curr ?? items[0].id);
+      bootstrappedWorkspaceRef.current = config.workspaceToken;
+      setActiveDocId(items[0].id);
       return;
     }
-    bootstrappedRef.current = true;
+    bootstrappedWorkspaceRef.current = config.workspaceToken;
     const starter = createStarterEssay(lang);
-    createDocumentApi(config.workspaceToken, starter)
+    createDocumentApi(config.workspaceToken, { ...starter, isSample: true })
       .then(async (res) => {
         await queryClient.invalidateQueries({ queryKey: ['documents', config.workspaceToken] });
-        await queryClient.invalidateQueries({ queryKey: ['style-samples', config.workspaceToken] });
         setActiveDocId(res.document.id);
       })
       .catch(() => {
-        setTitle(starter.title);
-        setSubtitle(starter.subtitle);
-        setMarkup(starter.markup);
+        setOfflineDraft(starter);
         setFocusedBlockId(starter.markup.blocks[0]?.id ?? null);
       });
   }, [docsQuery.data, config.workspaceToken, lang, queryClient]);
 
   useEffect(() => {
-    if (!docQuery.data) return;
-    const { document: doc, workbench } = docQuery.data;
-    setTitle(doc.title);
-    setSubtitle(doc.subtitle);
-    setMarkup(
-      doc.markup.blocks.length > 0
-        ? doc.markup
-        : { schema: 'thinker-markup/v2', blocks: [createHumanBlock('question', '', 0)] },
-    );
-    setRevision(doc.revision);
-    setWorkbenchEntries(workbench);
-    setDirty(false);
-    setSaveState('saved');
-    setFocusedBlockId((prev) =>
-      prev && doc.markup.blocks.some((b) => b.id === prev)
-        ? prev
-        : (doc.markup.blocks[0]?.id ?? null),
-    );
-  }, [docQuery.data]);
+    if (!activeDocId) {
+      coordinator.setSession(null);
+      setWorkbenchEntries([]);
+      return;
+    }
+    const current = coordinator.getSession();
+    if (isSameSessionTarget(current, config.workspaceToken, activeDocId)) {
+      return;
+    }
+    void loadDocumentIntoSession(config.workspaceToken, activeDocId);
+  }, [activeDocId, config.workspaceToken, coordinator, loadDocumentIntoSession]);
+
+  const title = session ? session.title : offlineDraft.title;
+  const subtitle = session ? session.subtitle : offlineDraft.subtitle;
+  const markup = session ? session.markup : offlineDraft.markup;
+
+  const applyDocumentEdit = useCallback(
+    (
+      updater: (curr: { title: string; subtitle: string; markup: ThinkerMarkupV2 }) => {
+        title?: string;
+        subtitle?: string;
+        markup?: ThinkerMarkupV2;
+      },
+    ) => {
+      const current = coordinator.getSession();
+      if (current) {
+        const patch = updater({
+          title: current.title,
+          subtitle: current.subtitle,
+          markup: current.markup,
+        });
+        coordinator.applyEdit(patch);
+      } else {
+        setOfflineDraft((prev) => ({ ...prev, ...updater(prev) }));
+      }
+    },
+    [coordinator],
+  );
 
   const flashHighlight = useCallback((ids: string[]) => {
     if (ids.length === 0) return;
@@ -186,54 +345,6 @@ export function StudioPage({
       setScrollTargetBlockId(null);
     }, 1800);
   }, []);
-
-  const flushSave = useCallback(async (): Promise<string | null> => {
-    if (!activeDocId) return null;
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    setSaveState('saving');
-    try {
-      const res = await saveDocumentApi(config.workspaceToken, activeDocId, {
-        title: title.trim() || t('untitledEssay'),
-        subtitle,
-        markup,
-        expectedRevision: revision,
-      });
-      setRevision(res.document.revision);
-      setDirty(false);
-      setSaveState('saved');
-      await queryClient.invalidateQueries({ queryKey: ['documents', config.workspaceToken] });
-      await queryClient.invalidateQueries({ queryKey: ['style-samples', config.workspaceToken] });
-      return res.document.id;
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        const res = await saveDocumentApi(config.workspaceToken, activeDocId, {
-          title: title.trim() || t('untitledEssay'),
-          subtitle,
-          markup,
-        });
-        setRevision(res.document.revision);
-        setDirty(false);
-        setSaveState('saved');
-        return res.document.id;
-      }
-      setSaveState('error');
-      return null;
-    }
-  }, [activeDocId, config.workspaceToken, markup, queryClient, revision, subtitle, t, title]);
-
-  useEffect(() => {
-    if (!dirty || !activeDocId) return;
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => {
-      void flushSave();
-    }, 900);
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    };
-  }, [dirty, activeDocId, flushSave]);
 
   const stats = useMemo(() => computeClientStats(markup), [markup]);
 
@@ -260,55 +371,149 @@ export function StudioPage({
     return true;
   }, [config.chatModel, config.normApiKey, t]);
 
-  const runResearchForBlock = useCallback(
-    async (targetBlock: ThinkerBlock, userFocus: string) => {
-      if (!activeDocId || !targetBlock.text.trim() || !requireNormReady()) return;
-      if (dirty) await flushSave();
-      setBusyKind('research');
+  const ensureFlushedBeforeNavigation = useCallback(async (): Promise<boolean> => {
+    const res = await coordinator.flush();
+    if (!res.ok) {
+      if (res.reason === 'conflict') {
+        setConflictOpen(true);
+      } else if (res.errorMessage) {
+        toast.error(res.errorMessage);
+      }
+      return false;
+    }
+    return true;
+  }, [coordinator]);
+
+  const handleSelectDocument = useCallback(
+    async (id: string) => {
+      if (id === activeDocId) return;
+      const ok = await ensureFlushedBeforeNavigation();
+      if (!ok) return;
+      setActiveDocId(id);
+    },
+    [activeDocId, ensureFlushedBeforeNavigation],
+  );
+
+  const handleResolveConflictLoadServer = useCallback(async () => {
+    const current = coordinator.getSession();
+    if (!current) return;
+    setResolvingConflict(true);
+    try {
+      await loadDocumentIntoSession(current.workspaceToken, current.documentId);
+      setConflictOpen(false);
+      toast.success(t('conflictResolvedLoaded'));
+    } finally {
+      setResolvingConflict(false);
+    }
+  }, [coordinator, loadDocumentIntoSession, t]);
+
+  const handleResolveConflictSaveCopy = useCallback(async () => {
+    const current = coordinator.getSession();
+    if (!current) return;
+    setResolvingConflict(true);
+    try {
+      const copySuffix = lang === 'zh' ? '（冲突副本）' : ' (Conflict Copy)';
+      const copyTitle = `${(current.title.trim() || t('untitledEssay')).slice(0, 180)}${copySuffix}`;
+      const res = await createDocumentApi(current.workspaceToken, {
+        title: copyTitle,
+        subtitle: current.subtitle,
+        markup: current.markup,
+      });
+      coordinator.setSession(createEditorSession(current.workspaceToken, res.document));
+      setWorkbenchEntries([]);
+      setActiveDocId(res.document.id);
+      setConflictOpen(false);
+      await queryClient.invalidateQueries({ queryKey: ['documents', current.workspaceToken] });
+      toast.success(t('conflictResolvedCopy'));
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : (err as Error).message);
+    } finally {
+      setResolvingConflict(false);
+    }
+  }, [coordinator, lang, queryClient, t]);
+
+  const runAiTask = useCallback(
+    async <T,>(
+      tab: WorkbenchTab,
+      fn: (snap: EditorSession) => Promise<T>,
+      onSuccess: (result: T, snap: EditorSession) => void,
+    ): Promise<boolean> => {
+      if (aiBusyRef.current !== null) return false;
+      if (!requireNormReady()) return false;
+      const current = coordinator.getSession();
+      if (!current) return false;
+
+      aiBusyRef.current = tab;
+      setBusyKind(tab);
       try {
-        const res = await runResearchApi(config.workspaceToken, config.normApiKey, {
-          documentId: activeDocId,
-          blockId: targetBlock.id,
-          model: config.chatModel,
-          searchModel: config.searchModel || undefined,
-          userFocus,
-          lang,
-          title: title || t('untitledEssay'),
-          markup,
-        });
-        setWorkbenchEntries((prev) => [res.entry, ...prev]);
+        const flushed = await coordinator.flush();
+        if (!flushed.ok) {
+          toast.error(t('saveBeforeAiFailed'));
+          return false;
+        }
+        const snap = coordinator.getSession();
+        if (!snap) return false;
+
+        const result = await fn(snap);
+        if (!isSameSessionTarget(coordinator.getSession(), snap.workspaceToken, snap.documentId)) {
+          return false;
+        }
+        onSuccess(result, snap);
+        return true;
       } catch (err) {
         toast.error(err instanceof ApiError ? err.message : (err as Error).message);
+        return false;
       } finally {
+        aiBusyRef.current = null;
         setBusyKind(null);
       }
     },
-    [activeDocId, config, dirty, flushSave, lang, markup, requireNormReady, t, title],
+    [coordinator, requireNormReady, t],
+  );
+
+  const runResearchForBlock = useCallback(
+    async (targetBlock: ThinkerBlock, userFocus: string) => {
+      if (!targetBlock.text.trim()) return;
+      await runAiTask(
+        'research',
+        (snap) =>
+          runResearchApi(snap.workspaceToken, config.normApiKey, {
+            documentId: snap.documentId,
+            blockId: targetBlock.id,
+            model: config.chatModel,
+            searchModel: config.searchModel || undefined,
+            userFocus,
+            lang,
+            title: snap.title || t('untitledEssay'),
+            subtitle: snap.subtitle,
+            markup: snap.markup,
+          }),
+        (res) => setWorkbenchEntries((prev) => [res.entry, ...prev]),
+      );
+    },
+    [config.chatModel, config.normApiKey, config.searchModel, lang, runAiTask, t],
   );
 
   const runDeduceForBlock = useCallback(
     async (targetBlock: ThinkerBlock, userPrompt: string) => {
-      if (!activeDocId || !targetBlock.text.trim() || !requireNormReady()) return;
-      if (dirty) await flushSave();
-      setBusyKind('deduction');
-      try {
-        const res = await runDeduceApi(config.workspaceToken, config.normApiKey, {
-          documentId: activeDocId,
-          blockId: targetBlock.id,
-          model: config.chatModel,
-          userPrompt,
-          lang,
-          title: title || t('untitledEssay'),
-          markup,
-        });
-        setWorkbenchEntries((prev) => [res.entry, ...prev]);
-      } catch (err) {
-        toast.error(err instanceof ApiError ? err.message : (err as Error).message);
-      } finally {
-        setBusyKind(null);
-      }
+      if (!targetBlock.text.trim()) return;
+      await runAiTask(
+        'deduction',
+        (snap) =>
+          runDeduceApi(snap.workspaceToken, config.normApiKey, {
+            documentId: snap.documentId,
+            blockId: targetBlock.id,
+            model: config.chatModel,
+            userPrompt,
+            lang,
+            title: snap.title || t('untitledEssay'),
+            subtitle: snap.subtitle,
+            markup: snap.markup,
+          }),
+        (res) => setWorkbenchEntries((prev) => [res.entry, ...prev]),
+      );
     },
-    [activeDocId, config, dirty, flushSave, lang, markup, requireNormReady, t, title],
+    [config.chatModel, config.normApiKey, lang, runAiTask, t],
   );
 
   const handleRunResearch = useCallback(
@@ -329,50 +534,43 @@ export function StudioPage({
     async (
       message: string,
       history: Array<{ role: 'user' | 'assistant'; content: string }>,
-    ) => {
-      if (!activeDocId || !anchoredBlock || !requireNormReady()) return;
-      if (dirty) await flushSave();
-      setBusyKind('dialogue');
-      try {
-        const res = await runDialogueApi(config.workspaceToken, config.normApiKey, {
-          documentId: activeDocId,
-          blockId: anchoredBlock.id,
-          model: config.chatModel,
-          message,
-          history,
-          lang,
-          title: title || t('untitledEssay'),
-          markup,
-        });
-        setWorkbenchEntries((prev) => [res.entry, ...prev]);
-      } catch (err) {
-        toast.error(err instanceof ApiError ? err.message : (err as Error).message);
-      } finally {
-        setBusyKind(null);
-      }
+    ): Promise<boolean> => {
+      if (!anchoredBlock) return false;
+      return runAiTask(
+        'dialogue',
+        (snap) =>
+          runDialogueApi(snap.workspaceToken, config.normApiKey, {
+            documentId: snap.documentId,
+            blockId: anchoredBlock.id,
+            model: config.chatModel,
+            message,
+            history,
+            lang,
+            title: snap.title || t('untitledEssay'),
+            subtitle: snap.subtitle,
+            markup: snap.markup,
+          }),
+        (res) => setWorkbenchEntries((prev) => [res.entry, ...prev]),
+      );
     },
-    [activeDocId, anchoredBlock, config, dirty, flushSave, lang, markup, requireNormReady, t, title],
+    [anchoredBlock, config.chatModel, config.normApiKey, lang, runAiTask, t],
   );
 
   const handleRunAudit = useCallback(async () => {
-    if (!activeDocId || !requireNormReady()) return;
-    if (dirty) await flushSave();
-    setBusyKind('audit');
-    try {
-      const res = await runAuditApi(config.workspaceToken, config.normApiKey, {
-        documentId: activeDocId,
-        model: config.chatModel,
-        lang,
-        title: title || t('untitledEssay'),
-        markup,
-      });
-      setWorkbenchEntries((prev) => [res.entry, ...prev]);
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : (err as Error).message);
-    } finally {
-      setBusyKind(null);
-    }
-  }, [activeDocId, config, dirty, flushSave, lang, markup, requireNormReady, t, title]);
+    await runAiTask(
+      'audit',
+      (snap) =>
+        runAuditApi(snap.workspaceToken, config.normApiKey, {
+          documentId: snap.documentId,
+          model: config.chatModel,
+          lang,
+          title: snap.title || t('untitledEssay'),
+          subtitle: snap.subtitle,
+          markup: snap.markup,
+        }),
+      (res) => setWorkbenchEntries((prev) => [res.entry, ...prev]),
+    );
+  }, [config.chatModel, config.normApiKey, lang, runAiTask, t]);
 
   const handleSummonWorkbench = useCallback(
     (blockId: string, preferredTab?: 'deduction' | 'research', autoRunIfEmpty = false) => {
@@ -382,7 +580,7 @@ export function StudioPage({
       setWorkbenchOpen(true);
       setWorkbenchTab(nextTab);
 
-      if (!autoRunIfEmpty || !target || !target.text.trim() || busyKind !== null) return;
+      if (!autoRunIfEmpty || !target || !target.text.trim() || aiBusyRef.current !== null) return;
       const hasExisting = workbenchEntries.some(
         (e) => e.blockId === blockId && e.kind === nextTab,
       );
@@ -393,16 +591,28 @@ export function StudioPage({
         void runResearchForBlock(target, '');
       }
     },
-    [busyKind, markup.blocks, runDeduceForBlock, runResearchForBlock, workbenchEntries],
+    [markup.blocks, runDeduceForBlock, runResearchForBlock, workbenchEntries],
   );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
+      if (e.isComposing || e.keyCode === 229) return;
+      const anyModalOpen =
+        settingsOpen || styleOpen || exportOpen || shortcutsOpen || conflictOpen;
       if (e.key === 'Escape') {
-        if (workbenchOpen) setWorkbenchOpen(false);
+        if (anyModalOpen) return;
+        if (navOpen) {
+          setNavOpen(false);
+          return;
+        }
+        if (workbenchOpen) {
+          setWorkbenchOpen(false);
+        }
         return;
       }
+      if (anyModalOpen) return;
+
+      const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       const lower = e.key.toLowerCase();
       if (lower === 'k' && !e.shiftKey) {
@@ -428,50 +638,62 @@ export function StudioPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [anchoredBlock, workbenchOpen, workbenchTab]);
+  }, [
+    anchoredBlock,
+    conflictOpen,
+    exportOpen,
+    navOpen,
+    settingsOpen,
+    shortcutsOpen,
+    styleOpen,
+    workbenchOpen,
+    workbenchTab,
+  ]);
 
   const handleUpdateBlockText = (blockId: string, nextText: string) => {
-    setMarkup((prev) => ({
-      ...prev,
-      blocks: prev.blocks.map((b) =>
-        b.id === blockId ? updateBlockTextWithProvenance(b, nextText) : b,
-      ),
+    applyDocumentEdit((curr) => ({
+      markup: {
+        ...curr.markup,
+        blocks: curr.markup.blocks.map((b) =>
+          b.id === blockId ? updateBlockTextWithProvenance(b, nextText) : b,
+        ),
+      },
     }));
-    setDirty(true);
   };
 
   const handleUpdateBlockKind = (blockId: string, kind: BlockKind) => {
-    setMarkup((prev) => ({
-      ...prev,
-      blocks: prev.blocks.map((b) =>
-        b.id === blockId ? { ...b, kind, updatedAt: new Date().toISOString() } : b,
-      ),
+    applyDocumentEdit((curr) => ({
+      markup: {
+        ...curr.markup,
+        blocks: curr.markup.blocks.map((b) =>
+          b.id === blockId ? { ...b, kind, updatedAt: new Date().toISOString() } : b,
+        ),
+      },
     }));
-    setDirty(true);
   };
 
   const handleUpdateBlockDepth = (blockId: string, depth: BlockDepth) => {
-    setMarkup((prev) => ({
-      ...prev,
-      blocks: prev.blocks.map((b) =>
-        b.id === blockId ? { ...b, depth, updatedAt: new Date().toISOString() } : b,
-      ),
+    applyDocumentEdit((curr) => ({
+      markup: {
+        ...curr.markup,
+        blocks: curr.markup.blocks.map((b) =>
+          b.id === blockId ? { ...b, depth, updatedAt: new Date().toISOString() } : b,
+        ),
+      },
     }));
-    setDirty(true);
   };
 
   const handleMoveBlock = (blockId: string, direction: 'up' | 'down') => {
-    setMarkup((prev) => {
-      const idx = prev.blocks.findIndex((b) => b.id === blockId);
-      if (idx === -1) return prev;
+    applyDocumentEdit((curr) => {
+      const idx = curr.markup.blocks.findIndex((b) => b.id === blockId);
+      if (idx === -1) return {};
       const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-      if (targetIdx < 0 || targetIdx >= prev.blocks.length) return prev;
-      const nextBlocks = [...prev.blocks];
+      if (targetIdx < 0 || targetIdx >= curr.markup.blocks.length) return {};
+      const nextBlocks = [...curr.markup.blocks];
       const [moved] = nextBlocks.splice(idx, 1);
       nextBlocks.splice(targetIdx, 0, moved);
-      return { ...prev, blocks: nextBlocks };
+      return { markup: { ...curr.markup, blocks: nextBlocks } };
     });
-    setDirty(true);
   };
 
   const handleInsertBlockBelow = (
@@ -480,23 +702,63 @@ export function StudioPage({
     depth: BlockDepth = 0,
   ): string => {
     const fresh = createHumanBlock(kind, '', depth);
-    setMarkup((prev) => {
-      const idx = prev.blocks.findIndex((b) => b.id === afterBlockId);
-      const nextBlocks = [...prev.blocks];
+    applyDocumentEdit((curr) => {
+      const idx = curr.markup.blocks.findIndex((b) => b.id === afterBlockId);
+      const nextBlocks = [...curr.markup.blocks];
       nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, fresh);
-      return { ...prev, blocks: nextBlocks };
+      return { markup: { ...curr.markup, blocks: nextBlocks } };
     });
     setFocusedBlockId(fresh.id);
-    setDirty(true);
     return fresh.id;
   };
 
   const handleDeleteBlock = (blockId: string) => {
-    setMarkup((prev) => {
-      if (prev.blocks.length <= 1) return prev;
-      return { ...prev, blocks: prev.blocks.filter((b) => b.id !== blockId) };
+    const currSession = coordinator.getSession();
+    const currBlocks = currSession ? currSession.markup.blocks : offlineDraft.markup.blocks;
+    if (currBlocks.length <= 1) return;
+    const idx = currBlocks.findIndex((b) => b.id === blockId);
+    if (idx === -1) return;
+    const removed = currBlocks[idx];
+    const neighbor = currBlocks[idx - 1] ?? currBlocks[idx + 1];
+    const originDocId = currSession?.documentId ?? null;
+    const originWorkspace = currSession?.workspaceToken ?? null;
+
+    applyDocumentEdit((curr) => {
+      if (curr.markup.blocks.length <= 1) return {};
+      return {
+        markup: {
+          ...curr.markup,
+          blocks: curr.markup.blocks.filter((b) => b.id !== blockId),
+        },
+      };
     });
-    setDirty(true);
+    if (neighbor) setFocusedBlockId(neighbor.id);
+
+    if (removed.text.trim()) {
+      toast(t('blockDeletedUndo'), {
+        action: {
+          label: t('undoAction'),
+          onClick: () => {
+            const live = coordinator.getSession();
+            if (
+              originDocId &&
+              originWorkspace &&
+              !isSameSessionTarget(live, originWorkspace, originDocId)
+            ) {
+              return;
+            }
+            applyDocumentEdit((curr) => {
+              if (curr.markup.blocks.some((b) => b.id === removed.id)) return {};
+              const nextBlocks = [...curr.markup.blocks];
+              nextBlocks.splice(Math.min(idx, nextBlocks.length), 0, removed);
+              return { markup: { ...curr.markup, blocks: nextBlocks } };
+            });
+            setFocusedBlockId(removed.id);
+            flashHighlight([removed.id]);
+          },
+        },
+      });
+    }
   };
 
   const handleAdoptBatch = (
@@ -512,17 +774,17 @@ export function StudioPage({
       createAdoptedAiBlock(it.text.trim(), workbenchKind, targetKind, targetDepth, it.sources),
     );
 
-    setMarkup((prev) => {
-      const idx = focusedBlockId ? prev.blocks.findIndex((b) => b.id === focusedBlockId) : -1;
-      const nextBlocks = [...prev.blocks];
+    applyDocumentEdit((curr) => {
+      const idx = focusedBlockId
+        ? curr.markup.blocks.findIndex((b) => b.id === focusedBlockId)
+        : -1;
+      const nextBlocks = [...curr.markup.blocks];
       nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, ...adoptedBlocks);
-      return { ...prev, blocks: nextBlocks };
+      return { markup: { ...curr.markup, blocks: nextBlocks } };
     });
 
-    const firstId = adoptedBlocks[0].id;
-    setFocusedBlockId(firstId);
+    setFocusedBlockId(adoptedBlocks[0].id);
     flashHighlight(adoptedBlocks.map((b) => b.id));
-    setDirty(true);
 
     if (targetKind === 'hypothesis') {
       setWorkbenchTab('research');
@@ -543,17 +805,23 @@ export function StudioPage({
     handleAdoptBatch([{ text, sources }], workbenchKind, targetKind);
   };
 
-  const handleSaveAsOpen = (text: string) => {
-    const openNode = createHumanBlock('open', text.trim(), anchoredBlock?.depth ?? 0);
-    setMarkup((prev) => {
-      const idx = focusedBlockId ? prev.blocks.findIndex((b) => b.id === focusedBlockId) : -1;
-      const nextBlocks = [...prev.blocks];
+  const handleSaveAsOpen = (text: string, workbenchKind: WorkbenchKind) => {
+    const openNode = createAdoptedAiBlock(
+      text.trim(),
+      workbenchKind,
+      'open',
+      anchoredBlock?.depth ?? 0,
+    );
+    applyDocumentEdit((curr) => {
+      const idx = focusedBlockId
+        ? curr.markup.blocks.findIndex((b) => b.id === focusedBlockId)
+        : -1;
+      const nextBlocks = [...curr.markup.blocks];
       nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, openNode);
-      return { ...prev, blocks: nextBlocks };
+      return { markup: { ...curr.markup, blocks: nextBlocks } };
     });
     setFocusedBlockId(openNode.id);
     flashHighlight([openNode.id]);
-    setDirty(true);
     toast.success(t('savedAsOpenToast'));
   };
 
@@ -564,6 +832,8 @@ export function StudioPage({
   };
 
   const handleNewEssay = async () => {
+    const ok = await ensureFlushedBeforeNavigation();
+    if (!ok) return;
     const fresh: ThinkerMarkupV2 = {
       schema: 'thinker-markup/v2',
       blocks: [
@@ -586,11 +856,12 @@ export function StudioPage({
   };
 
   const handleLoadSample = async () => {
+    const ok = await ensureFlushedBeforeNavigation();
+    if (!ok) return;
     const sample = createStarterEssay(lang);
     try {
-      const res = await createDocumentApi(config.workspaceToken, sample);
+      const res = await createDocumentApi(config.workspaceToken, { ...sample, isSample: true });
       await queryClient.invalidateQueries({ queryKey: ['documents', config.workspaceToken] });
-      await queryClient.invalidateQueries({ queryKey: ['style-samples', config.workspaceToken] });
       setActiveDocId(res.document.id);
       setNavOpen(false);
     } catch (err) {
@@ -600,11 +871,20 @@ export function StudioPage({
 
   const handleDeleteDoc = async (id: string) => {
     if (!window.confirm(t('confirmDelete'))) return;
+    if (id !== activeDocId) {
+      const ok = await ensureFlushedBeforeNavigation();
+      if (!ok) return;
+    } else {
+      coordinator.clearDebounce();
+    }
     try {
       await deleteDocumentApi(config.workspaceToken, id);
       await queryClient.invalidateQueries({ queryKey: ['documents', config.workspaceToken] });
+      await queryClient.invalidateQueries({ queryKey: ['style-samples', config.workspaceToken] });
       if (id === activeDocId) {
-        const remaining = (docsQuery.data?.items ?? []).filter((d) => d.id !== id);
+        coordinator.setSession(null);
+        setWorkbenchEntries([]);
+        const remaining = documents.filter((d) => d.id !== id);
         setActiveDocId(remaining[0]?.id ?? null);
       }
     } catch (err) {
@@ -614,17 +894,38 @@ export function StudioPage({
 
   const handleSaveConfig = (next: ThinkerLocalConfig) => {
     setConfig(next);
-    saveLocalConfig(next);
+    const saved = saveLocalConfig(next);
+    setStorageWarning(!saved.ok);
+    if (!saved.ok) {
+      toast.warning(t('storageUnavailableWarning'));
+    }
   };
 
-  const handleSwitchWorkspaceToken = (nextToken: string) => {
+  const handleSwitchWorkspaceToken = async (nextToken: string): Promise<boolean> => {
+    const ok = await ensureFlushedBeforeNavigation();
+    if (!ok) return false;
+    try {
+      await listDocumentsApi(nextToken, { limit: 1 });
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : (err as Error).message);
+      return false;
+    }
+
     const next = { ...config, workspaceToken: nextToken };
-    bootstrappedRef.current = false;
+    const saved = saveLocalConfig(next);
+    setStorageWarning(!saved.ok);
+    if (!saved.ok) {
+      toast.warning(t('storageUnavailableWarning'));
+    }
+
+    bootstrappedWorkspaceRef.current = null;
+    coordinator.setSession(null);
+    setWorkbenchEntries([]);
     setActiveDocId(null);
     setConfig(next);
-    saveLocalConfig(next);
     void queryClient.invalidateQueries();
     toast.success(t('settingsSaved'));
+    return true;
   };
 
   const handleTogglePinStyle = async (id: string, pinned: boolean) => {
@@ -638,6 +939,7 @@ export function StudioPage({
   };
 
   const normConnected = Boolean(config.normApiKey.trim() && config.chatModel.trim());
+  const saveStatus = session?.saveStatus ?? 'saved';
 
   return (
     <div className="flex h-full flex-col bg-[var(--background)] text-[var(--foreground)]">
@@ -661,15 +963,32 @@ export function StudioPage({
           <span className="hidden max-w-[260px] truncate text-xs text-[var(--muted-foreground)] md:inline">
             {title || t('untitledEssay')}
           </span>
-          <span className="ml-1 hidden text-[11px] text-[var(--muted-foreground)]/80 sm:inline">
-            {saveState === 'saving'
-              ? t('saving')
-              : saveState === 'error'
-                ? t('saveFailed')
+          {saveStatus === 'conflict' ? (
+            <button
+              type="button"
+              onClick={() => setConflictOpen(true)}
+              className="ml-1 inline-flex items-center gap-1 rounded border border-red-400/70 bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100 dark:border-red-800 dark:bg-red-950/50 dark:text-red-300 cursor-pointer"
+            >
+              <AlertTriangle className="h-3 w-3" />
+              {t('saveStateConflict')}
+            </button>
+          ) : saveStatus === 'error' ? (
+            <button
+              type="button"
+              onClick={() => void coordinator.flush()}
+              className="ml-1 inline-flex items-center gap-1 rounded border border-amber-400/70 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300 cursor-pointer"
+            >
+              {t('saveStateError')} · {t('retrySave')}
+            </button>
+          ) : (
+            <span className="ml-1 hidden text-[11px] text-[var(--muted-foreground)]/80 sm:inline">
+              {saveStatus === 'saving' || saveStatus === 'dirty'
+                ? t('saving')
                 : activeDocId
                   ? t('saved')
                   : t('offlineMode')}
-          </span>
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1">
@@ -776,14 +1095,8 @@ export function StudioPage({
             highlightedBlockIds={highlightedBlockIds}
             scrollTargetBlockId={scrollTargetBlockId}
             workbenchCountByBlock={workbenchCountByBlock}
-            onChangeTitle={(v) => {
-              setTitle(v);
-              setDirty(true);
-            }}
-            onChangeSubtitle={(v) => {
-              setSubtitle(v);
-              setDirty(true);
-            }}
+            onChangeTitle={(v) => applyDocumentEdit(() => ({ title: v }))}
+            onChangeSubtitle={(v) => applyDocumentEdit(() => ({ subtitle: v }))}
             onFocusBlock={setFocusedBlockId}
             onUpdateBlockText={handleUpdateBlockText}
             onUpdateBlockKind={handleUpdateBlockKind}
@@ -854,14 +1167,17 @@ export function StudioPage({
       <NavDrawer
         open={navOpen}
         onClose={() => setNavOpen(false)}
-        documents={docsQuery.data?.items ?? []}
+        documents={documents}
+        hasMoreDocuments={Boolean(activeNextCursor)}
+        loadingMoreDocuments={loadingMoreDocs}
+        onLoadMoreDocuments={() => void handleLoadMoreDocuments()}
         activeDocumentId={activeDocId}
         styleSampleCount={styleQuery.data?.items.length ?? 0}
         normConnected={normConnected}
-        onSelectDocument={(id) => setActiveDocId(id)}
-        onNewEssay={handleNewEssay}
-        onLoadSample={handleLoadSample}
-        onDeleteDocument={handleDeleteDoc}
+        onSelectDocument={(id) => void handleSelectDocument(id)}
+        onNewEssay={() => void handleNewEssay()}
+        onLoadSample={() => void handleLoadSample()}
+        onDeleteDocument={(id) => void handleDeleteDoc(id)}
         onOpenStyle={() => setStyleOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenShortcuts={() => setShortcutsOpen(true)}
@@ -879,6 +1195,7 @@ export function StudioPage({
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         config={config}
+        storageWarning={storageWarning}
         onSaveConfig={handleSaveConfig}
         onSwitchWorkspaceToken={handleSwitchWorkspaceToken}
       />
@@ -890,6 +1207,40 @@ export function StudioPage({
         subtitle={subtitle}
         markup={markup}
       />
+
+      {/* Explicit CAS 409 Conflict Resolution Modal */}
+      <Dialog
+        open={conflictOpen}
+        onClose={() => setConflictOpen(false)}
+        title={t('conflictTitle')}
+        description={t('conflictDesc')}
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-3">
+          {session?.conflictServerRevision !== undefined && (
+            <div className="rounded-md border border-[var(--border)] bg-[var(--muted)]/40 px-3 py-2 font-mono text-[11px] text-[var(--muted-foreground)]">
+              Local base rev #{session.serverRevision} · Server rev #{session.conflictServerRevision}
+            </div>
+          )}
+          <div className="flex flex-col gap-2">
+            <Button
+              size="sm"
+              disabled={resolvingConflict}
+              onClick={() => void handleResolveConflictSaveCopy()}
+            >
+              {t('conflictSaveCopy')}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={resolvingConflict}
+              onClick={() => void handleResolveConflictLoadServer()}
+            >
+              {t('conflictLoadServer')}
+            </Button>
+          </div>
+        </div>
+      </Dialog>
 
       <Dialog
         open={shortcutsOpen}

@@ -1,5 +1,5 @@
+import { sanitizeHttpUrl, type DocumentStats, type ThinkerBlock, type ThinkerMarkupV2 } from './markup';
 import { stripReasoningMarkup, type ChatMessage, type NormSearchSource } from './norm';
-import type { DocumentStats, ThinkerBlock, ThinkerMarkupV2 } from './markup';
 
 export type ContentLanguage = 'zh' | 'en';
 
@@ -25,6 +25,7 @@ export interface ResearchPayload {
   queries: string[];
   searchModelUsed: string | null;
   searchWarning?: string;
+  offlineAnalysis?: boolean;
   verdictSummary: string;
   confidence: 'high' | 'medium' | 'low';
   evidenceCards: EvidenceCard[];
@@ -53,7 +54,14 @@ export interface DeductionPayload {
   missingVariables: string[];
 }
 
-export interface AuditIssue {
+export interface DialoguePayload {
+  userMessage: string;
+  reply: string;
+  candidateSnippet: string | null;
+  sharpQuestion: string;
+}
+
+export interface StructureAuditIssue {
   blockId: string;
   section: string;
   severity: 'high' | 'medium' | 'low';
@@ -64,28 +72,24 @@ export interface AuditIssue {
 export interface StructureAuditPayload {
   overallSummary: string;
   thesisClarity: 'sharp' | 'mixed' | 'diffuse';
-  argumentSplits: AuditIssue[];
-  balanceIssues: AuditIssue[];
-  unsupportedClaims: AuditIssue[];
+  argumentSplits: StructureAuditIssue[];
+  balanceIssues: StructureAuditIssue[];
+  unsupportedClaims: StructureAuditIssue[];
   nextActions: string[];
 }
 
 export const PLAIN_LANGUAGE_DISCIPLINE = [
-  'LANGUAGE VALUE (NON-NEGOTIABLE):',
-  '- Write like a mathematician or physicist doing a proof—NOT like a columnist or essayist.',
-  '- Use the plainest, shortest, most direct everyday sentences possible.',
-  '- Strictly FORBID ornate rhetoric, lyrical prose, grand metaphors, buzzwords, or AI clichés (e.g., "It is worth noting", "fundamentally transforms", "tapestry", "delve").',
-  '- State only premises, causal steps, numbers, edge cases, counterexamples, and explicit unknowns.',
-  '- Output ONLY the final compact JSON object. Never include chain-of-thought, preamble, or commentary outside JSON.',
+  'LANGUAGE & STYLE DISCIPLINE (NON-NEGOTIABLE):',
+  '- Thinker serves logical proof, NEVER prose or essay embellishment.',
+  '- Use the plainest, shortest, most direct words possible. Zero flowery metaphors, zero filler intros ("It is worth noting...", "In essence..."), zero rhetorical padding.',
+  '- Prefer concrete nouns, explicit causal verbs, and falsifiable conditions.',
 ].join('\n');
 
 export const PLAIN_LANGUAGE_DISCIPLINE_ZH = [
-  '语言价值观（不可妥协）：',
-  '- 像数学家或物理学家写证明一样表达，绝不写成专栏散文。',
-  '- 用最朴素、简短、直白的日常短句，能一句话说清绝不写两句。',
-  '- 严禁华丽辞藻、抒情修辞、宏大比喻与 AI 套话（如「值得注意的是」「综上所述」「范式转移」「赋能」「本质上来说」「显而易见」）。',
-  '- 只陈述前提、因果、数字、边界条件、反例与明确未知。',
-  '- 只输出最终的紧凑 JSON 对象，严禁在 JSON 前后输出思考过程、分析步骤或任何多余文字。',
+  '语言与文风铁律（不可违背）：',
+  '- Thinker 只服务于逻辑论证与数学式证明，绝不写散文、绝不润色抒情。',
+  '- 必须使用最朴素、最简洁、最直接的语言。严禁华丽辞藻、比喻堆砌与 AI 套话（如「值得注意的是」「本质上」「综上所述」「不可否认」）。',
+  '- 每句话只表达一个清晰事实、因果关系或可证伪条件，能用 15 个字说清就绝不用 30 个字。',
 ].join('\n');
 
 function countLanguageSignals(text: string): { han: number; latinLetters: number } {
@@ -98,6 +102,7 @@ export function detectContentLanguage(options: {
   targetText?: string;
   userInput?: string;
   title?: string;
+  subtitle?: string;
   blocks?: Array<{ text: string }>;
   fallback?: ContentLanguage;
 }): ContentLanguage {
@@ -119,7 +124,11 @@ export function detectContentLanguage(options: {
   const primaryDecision = decide(primary);
   if (primaryDecision) return primaryDecision;
 
-  const docText = [options.title ?? '', ...(options.blocks ?? []).map((b) => b.text)].join(' ');
+  const docText = [
+    options.title ?? '',
+    options.subtitle ?? '',
+    ...(options.blocks ?? []).map((b) => b.text),
+  ].join(' ');
   const docDecision = decide(docText);
   if (docDecision) return docDecision;
 
@@ -237,6 +246,17 @@ export function clampText(text: string, maxChars: number): string {
   return `${slice.trimEnd()}…`;
 }
 
+/**
+ * Strip leaked reasoning tags (e.g. <think>...</think>) from decoded JSON text fields
+ * before clamping, preventing CoT markup from sneaking inside JSON string values.
+ */
+export function sanitizeModelText(raw: unknown, maxChars: number): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = stripReasoningMarkup(raw);
+  if (!cleaned) return '';
+  return clampText(cleaned, maxChars);
+}
+
 export function buildJsonRepairMessages(
   rawDraft: string,
   schemaHint: string,
@@ -320,12 +340,21 @@ export function formatProofContext(
   markup: ThinkerMarkupV2,
   targetBlockId?: string,
   lang: ContentLanguage = 'en',
+  subtitle?: string,
 ): string {
   const header =
     lang === 'zh'
       ? `证明主题：${title || '（未命名）'}`
       : `Proof Topic: ${title || '(Untitled)'}`;
   const lines: string[] = [header];
+  const cleanSubtitle = subtitle?.trim();
+  if (cleanSubtitle) {
+    lines.push(
+      lang === 'zh'
+        ? `核心前提 / 副标题：${cleanSubtitle}`
+        : `Core Premise / Subtitle: ${cleanSubtitle}`,
+    );
+  }
   for (const block of markup.blocks) {
     const indent = '  '.repeat(block.depth);
     const marker =
@@ -349,6 +378,7 @@ export function buildSearchPlanMessages(
   markup: ThinkerMarkupV2,
   userFocus: string,
   lang: ContentLanguage,
+  subtitle?: string,
 ): ChatMessage[] {
   if (lang === 'zh') {
     return [
@@ -366,7 +396,7 @@ export function buildSearchPlanMessages(
       {
         role: 'user',
         content: [
-          formatProofContext(title, markup, block.id, 'zh'),
+          formatProofContext(title, markup, block.id, 'zh', subtitle),
           userFocus.trim() ? `\n用户重点核验方向：${userFocus.trim()}` : '',
           `\n当前锚定节点（${block.kind}）：\n${block.text}`,
         ].join('\n'),
@@ -387,7 +417,7 @@ export function buildSearchPlanMessages(
     {
       role: 'user',
       content: [
-        formatProofContext(title, markup, block.id, 'en'),
+        formatProofContext(title, markup, block.id, 'en', subtitle),
         userFocus.trim() ? `\nSpecific verification focus: ${userFocus.trim()}` : '',
         `\nTarget node (${block.kind}):\n${block.text}`,
       ].join('\n'),
@@ -397,6 +427,7 @@ export function buildSearchPlanMessages(
 
 export function buildResearchSynthesisMessages(options: {
   title: string;
+  subtitle?: string;
   block: ThinkerBlock;
   markup: ThinkerMarkupV2;
   userFocus: string;
@@ -406,17 +437,17 @@ export function buildResearchSynthesisMessages(options: {
 }): ChatMessage[] {
   const styleBlock = formatStyleCalibration(options.styleSamples, options.lang);
   const topSources = options.sources.slice(0, 10);
+  const hasSources = topSources.length > 0;
 
   if (options.lang === 'zh') {
-    const sourcesText =
-      topSources.length === 0
-        ? '（未获取到实时搜索结果。如实说明，严禁编造任何链接或数字。）'
-        : topSources
-            .map(
-              (s, idx) =>
-                `[${idx + 1}] 标题：${s.title ?? '（无标题）'}\nURL：${s.url}\n摘要：${(s.snippet ?? '（无摘要）').slice(0, 420)}`,
-            )
-            .join('\n\n');
+    const sourcesText = !hasSources
+      ? '（未获取到实时搜索结果。严禁编造任何链接、数字或证据卡；evidenceCards 必须为空数组 []，confidence 必须为 "low"，candidateSnippet 必须为空字符串 ""，仅在 verdictSummary、blindSpots 与 followUpQuestions 中给出离线证伪思路与应查指标。）'
+      : topSources
+          .map(
+            (s, idx) =>
+              `[${idx + 1}] 标题：${s.title ?? '（无标题）'}\nURL：${s.url}\n摘要：${(s.snippet ?? '（无摘要）').slice(0, 420)}`,
+          )
+          .join('\n\n');
 
     return [
       {
@@ -426,11 +457,11 @@ export function buildResearchSynthesisMessages(options: {
           PLAIN_LANGUAGE_DISCIPLINE_ZH,
           '硬规则与篇幅上限：',
           '1. 全部字段必须使用简体中文（专有名词/引用原文除外）。',
-          '2. evidenceCards 中的每个 sourceUrl 必须原样复制自下方「实时搜索来源」，严禁编造链接。',
-          '3. verdictSummary 严格控制在 1–2 句短话（不超过 90 字），直接给核验结论。',
-          '4. evidenceCards 输出 3–6 条（若来源少于 3 条则按实际来源数输出），尽量覆盖不同来源与维度（佐证、反例/证伪、适用边界），方便作者深度阅读后多选挑选；每条 headline ≤ 30 字、dataPoint ≤ 55 字、analysis 为 1–2 句精炼判读（≤ 85 字）、adoptText 为 1–2 句可直接采纳进文章的朴素证据陈述（≤ 95 字）。',
+          '2. evidenceCards 中的每个 sourceUrl 必须原样复制自下方「实时搜索来源」，严禁编造链接；若无任何实时搜索来源，evidenceCards 必须为 []，confidence 必须为 "low"，candidateSnippet 必须为 ""。',
+          '3. verdictSummary 严格控制在 1–2 句短话（不超过 90 字），直接给核验结论（无联网来源时明确注明为离线分析）。',
+          '4. 有实时来源时，evidenceCards 输出 3–6 条（若来源少于 3 条则按实际来源数输出），尽量覆盖不同来源与维度（佐证、反例/证伪、适用边界），方便作者深度阅读后多选挑选；每条 headline ≤ 30 字、dataPoint ≤ 55 字、analysis 为 1–2 句精炼判读（≤ 85 字）、adoptText 为 1–2 句可直接采纳进文章的朴素证据陈述（≤ 95 字）。',
           '5. blindSpots 最多 3 条、followUpQuestions 最多 2 条，每条 1 句短话。',
-          '6. candidateSnippet 为 1–2 句综合事实陈述（≤ 95 字），供作者整体快速采纳。',
+          '6. 有实时来源时，candidateSnippet 为 1–2 句综合事实陈述（≤ 95 字），供作者整体快速采纳。',
           styleBlock,
           '只输出严格 JSON：',
           '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"adoptText":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
@@ -441,7 +472,7 @@ export function buildResearchSynthesisMessages(options: {
       {
         role: 'user',
         content: [
-          formatProofContext(options.title, options.markup, options.block.id, 'zh'),
+          formatProofContext(options.title, options.markup, options.block.id, 'zh', options.subtitle),
           options.userFocus.trim() ? `\n用户重点追问：${options.userFocus.trim()}` : '',
           `\n当前锚定节点（${options.block.kind}）：\n${options.block.text}`,
           `\n实时搜索来源：\n${sourcesText}`,
@@ -450,15 +481,14 @@ export function buildResearchSynthesisMessages(options: {
     ];
   }
 
-  const sourcesText =
-    topSources.length === 0
-      ? '(No live web search results were returned. State this plainly; NEVER fabricate URLs or data.)'
-      : topSources
-          .map(
-            (s, idx) =>
-              `[${idx + 1}] Title: ${s.title ?? '(untitled)'}\nURL: ${s.url}\nSnippet: ${(s.snippet ?? '(no snippet)').slice(0, 420)}`,
-          )
-          .join('\n\n');
+  const sourcesText = !hasSources
+    ? '(No live web search results were returned. NEVER fabricate URLs, data, or evidence cards. Return evidenceCards: [], confidence: "low", candidateSnippet: "", and limit verdictSummary/blindSpots/followUpQuestions to offline falsification angles and what primary data should be checked.)'
+    : topSources
+        .map(
+          (s, idx) =>
+            `[${idx + 1}] Title: ${s.title ?? '(untitled)'}\nURL: ${s.url}\nSnippet: ${(s.snippet ?? '(no snippet)').slice(0, 420)}`,
+        )
+        .join('\n\n');
 
   return [
     {
@@ -468,11 +498,11 @@ export function buildResearchSynthesisMessages(options: {
         PLAIN_LANGUAGE_DISCIPLINE,
         'HARD RULES & LENGTH BUDGETS:',
         '1. Respond strictly in concise, plain English.',
-        '2. Every sourceUrl in evidenceCards MUST be copied verbatim from PROVIDED LIVE WEB SOURCES. Never invent a URL.',
-        '3. verdictSummary: 1–2 short sentences MAX (<= 40 words). Direct verdict only.',
-        '4. evidenceCards: 3–6 distinct items (or as many as distinct live sources allow), spanning supporting data, counterexamples, and boundary conditions. Per card: headline <= 14 words, dataPoint <= 24 words, analysis = 1–2 tight sentences (<= 38 words), adoptText = 1–2 plain factual sentences ready to adopt directly as an Evidence node (<= 42 words).',
+        '2. Every sourceUrl in evidenceCards MUST be copied verbatim from PROVIDED LIVE WEB SOURCES. Never invent a URL. If no live sources are provided, evidenceCards MUST be [], confidence MUST be "low", and candidateSnippet MUST be "".',
+        '3. verdictSummary: 1–2 short sentences MAX (<= 40 words). Direct verdict only (explicitly mark offline analysis if no live sources exist).',
+        '4. When live sources exist, evidenceCards: 3–6 distinct items (or as many as distinct live sources allow), spanning supporting data, counterexamples, and boundary conditions. Per card: headline <= 14 words, dataPoint <= 24 words, analysis = 1–2 tight sentences (<= 38 words), adoptText = 1–2 plain factual sentences ready to adopt directly as an Evidence node (<= 42 words).',
         '5. blindSpots: max 3 short bullets; followUpQuestions: max 2 short questions.',
-        '6. candidateSnippet: 1–2 plain factual summary sentences (<= 42 words).',
+        '6. When live sources exist, candidateSnippet: 1–2 plain factual summary sentences (<= 42 words).',
         styleBlock,
         'Output ONLY strict JSON:',
         '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"adoptText":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
@@ -483,7 +513,7 @@ export function buildResearchSynthesisMessages(options: {
     {
       role: 'user',
       content: [
-        formatProofContext(options.title, options.markup, options.block.id, 'en'),
+        formatProofContext(options.title, options.markup, options.block.id, 'en', options.subtitle),
         options.userFocus.trim() ? `\nSpecific question: ${options.userFocus.trim()}` : '',
         `\nTARGET NODE (${options.block.kind}):\n${options.block.text}`,
         `\nPROVIDED LIVE WEB SOURCES:\n${sourcesText}`,
@@ -496,9 +526,14 @@ export function verifyEvidenceCards(
   rawCards: unknown,
   realSources: NormSearchSource[],
 ): EvidenceCard[] {
-  if (!Array.isArray(rawCards)) return [];
-  const allowedUrls = new Map<string, NormSearchSource>();
-  for (const s of realSources) allowedUrls.set(s.url.trim(), s);
+  if (!Array.isArray(rawCards) || realSources.length === 0) return [];
+  const allowedUrls = new Map<string, NormSearchSource & { safeUrl: string }>();
+  for (const s of realSources) {
+    const safeUrl = sanitizeHttpUrl(s.url);
+    if (!safeUrl) continue;
+    allowedUrls.set(s.url.trim(), { ...s, safeUrl });
+    allowedUrls.set(safeUrl, { ...s, safeUrl });
+  }
 
   const out: EvidenceCard[] = [];
   for (const item of rawCards) {
@@ -506,26 +541,21 @@ export function verifyEvidenceCards(
     if (!item || typeof item !== 'object') continue;
     const c = item as Record<string, unknown>;
     const rawUrl = typeof c.sourceUrl === 'string' ? c.sourceUrl.trim() : '';
-    const matched = allowedUrls.get(rawUrl);
+    const safeRawUrl = sanitizeHttpUrl(rawUrl);
+    const matched = allowedUrls.get(rawUrl) ?? (safeRawUrl ? allowedUrls.get(safeRawUrl) : undefined);
     if (!matched) continue;
 
     const verdict =
       c.verdict === 'supports' || c.verdict === 'challenges' || c.verdict === 'nuances'
         ? c.verdict
         : 'nuances';
-    const headline = clampText(
-      typeof c.headline === 'string' && c.headline.trim()
-        ? c.headline
-        : (matched.title ?? rawUrl),
-      120,
-    );
-    const dataPoint = clampText(typeof c.dataPoint === 'string' ? c.dataPoint : '', 180);
-    const analysis = clampText(typeof c.analysis === 'string' ? c.analysis : '', 280);
+    const headline =
+      sanitizeModelText(c.headline, 120) ||
+      clampText(matched.title ?? matched.safeUrl, 120);
+    const dataPoint = sanitizeModelText(c.dataPoint, 180);
+    const analysis = sanitizeModelText(c.analysis, 280);
     const fallbackAdopt = dataPoint ? `${headline}（${dataPoint}）` : headline;
-    const adoptText = clampText(
-      typeof c.adoptText === 'string' && c.adoptText.trim() ? c.adoptText : fallbackAdopt,
-      260,
-    );
+    const adoptText = sanitizeModelText(c.adoptText, 260) || clampText(fallbackAdopt, 260);
     const sourceExcerpt =
       typeof matched.snippet === 'string' && matched.snippet.trim()
         ? clampText(matched.snippet, 600)
@@ -537,13 +567,10 @@ export function verifyEvidenceCards(
       dataPoint,
       analysis,
       adoptText,
-      sourceTitle: clampText(
-        typeof c.sourceTitle === 'string' && c.sourceTitle.trim()
-          ? c.sourceTitle
-          : (matched.title ?? rawUrl),
-        100,
-      ),
-      sourceUrl: matched.url,
+      sourceTitle:
+        sanitizeModelText(c.sourceTitle, 100) ||
+        clampText(matched.title ?? matched.safeUrl, 100),
+      sourceUrl: matched.safeUrl,
       ...(sourceExcerpt ? { sourceExcerpt } : {}),
     });
   }
@@ -552,6 +579,7 @@ export function verifyEvidenceCards(
 
 export function buildDeductionMessages(options: {
   title: string;
+  subtitle?: string;
   block: ThinkerBlock;
   markup: ThinkerMarkupV2;
   userPrompt: string;
@@ -588,7 +616,7 @@ export function buildDeductionMessages(options: {
       {
         role: 'user',
         content: [
-          formatProofContext(options.title, options.markup, options.block.id, 'zh'),
+          formatProofContext(options.title, options.markup, options.block.id, 'zh', options.subtitle),
           `\n当前锚定节点（${options.block.kind}）：\n${options.block.text}`,
           options.userPrompt.trim()
             ? `\n作者指定的正交维度或约束：${options.userPrompt.trim()}`
@@ -624,7 +652,7 @@ export function buildDeductionMessages(options: {
     {
       role: 'user',
       content: [
-        formatProofContext(options.title, options.markup, options.block.id, 'en'),
+        formatProofContext(options.title, options.markup, options.block.id, 'en', options.subtitle),
         `\nTARGET NODE (${options.block.kind}):\n${options.block.text}`,
         options.userPrompt.trim()
           ? `\nAuthor’s deduction constraint: ${options.userPrompt.trim()}`
@@ -636,6 +664,7 @@ export function buildDeductionMessages(options: {
 
 export function buildDialogueMessages(options: {
   title: string;
+  subtitle?: string;
   block: ThinkerBlock;
   markup: ThinkerMarkupV2;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -667,7 +696,7 @@ export function buildDialogueMessages(options: {
           {
             role: 'user',
             content: [
-              formatProofContext(options.title, options.markup, options.block.id, 'zh'),
+              formatProofContext(options.title, options.markup, options.block.id, 'zh', options.subtitle),
               `\n当前锚定节点（${options.block.kind}）：\n${options.block.text}`,
             ].join('\n'),
           },
@@ -692,7 +721,7 @@ export function buildDialogueMessages(options: {
           {
             role: 'user',
             content: [
-              formatProofContext(options.title, options.markup, options.block.id, 'en'),
+              formatProofContext(options.title, options.markup, options.block.id, 'en', options.subtitle),
               `\nANCHORED NODE (${options.block.kind}):\n${options.block.text}`,
             ].join('\n'),
           },
@@ -707,6 +736,7 @@ export function buildDialogueMessages(options: {
 
 export function buildStructureAuditMessages(options: {
   title: string;
+  subtitle?: string;
   markup: ThinkerMarkupV2;
   stats: DocumentStats;
   lang: ContentLanguage;
@@ -741,7 +771,7 @@ export function buildStructureAuditMessages(options: {
       {
         role: 'user',
         content: [
-          formatProofContext(options.title, options.markup, undefined, 'zh'),
+          formatProofContext(options.title, options.markup, undefined, 'zh', options.subtitle),
           `\n节点统计（${kindSummary}；共 ${options.stats.totalChars} 字；无证据支撑的猜想：${options.stats.unsupportedHypothesisIds.join(', ') || '无'}）`,
           `\n主干占比：\n${branchReport}`,
         ].join('\n'),
@@ -767,7 +797,7 @@ export function buildStructureAuditMessages(options: {
     {
       role: 'user',
       content: [
-        formatProofContext(options.title, options.markup, undefined, 'en'),
+        formatProofContext(options.title, options.markup, undefined, 'en', options.subtitle),
         `\nNODE INVENTORY (${kindSummary}; total ${options.stats.totalChars} chars; hypotheses without local evidence: ${options.stats.unsupportedHypothesisIds.join(', ') || 'none'})`,
         `\nBRANCH WEIGHTS:\n${branchReport}`,
       ].join('\n'),

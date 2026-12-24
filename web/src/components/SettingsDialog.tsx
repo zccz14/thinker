@@ -1,26 +1,37 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, ExternalLink, KeyRound, Loader2, RefreshCw } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiError, fetchNormModelsApi } from '../lib/api';
 import { useI18n } from '../lib/i18n';
-import type { ThinkerLocalConfig } from '../lib/workspace';
-import { Badge, Button, Dialog, Input, Select } from './ui/primitives';
+import { validateWorkspaceToken, type ThinkerLocalConfig } from '../lib/workspace';
+import { Badge, Button, cn, Dialog, Input, Select } from './ui/primitives';
 
 export function SettingsDialog({
   open,
   onClose,
   config,
+  storageWarning,
   onSaveConfig,
   onSwitchWorkspaceToken,
 }: {
   open: boolean;
   onClose: () => void;
   config: ThinkerLocalConfig;
+  storageWarning: boolean;
   onSaveConfig: (next: ThinkerLocalConfig) => void;
-  onSwitchWorkspaceToken: (nextToken: string) => void;
+  onSwitchWorkspaceToken: (nextToken: string) => Promise<boolean>;
 }) {
   const { t } = useI18n();
   const [normKey, setNormKey] = useState(config.normApiKey);
+  const [persistKey, setPersistKey] = useState(config.persistNormApiKey);
   const [chatModel, setChatModel] = useState(config.chatModel);
   const [searchModel, setSearchModel] = useState<'' | 'deepseek-search' | 'openai-search'>(
     config.searchModel,
@@ -30,18 +41,22 @@ export function SettingsDialog({
     config.availableSearchModels,
   );
   const [verifying, setVerifying] = useState(false);
+  const [switchingToken, setSwitchingToken] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [tokenError, setTokenError] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
   const [importToken, setImportToken] = useState('');
 
   useEffect(() => {
     if (!open) return;
     setNormKey(config.normApiKey);
+    setPersistKey(config.persistNormApiKey);
     setChatModel(config.chatModel);
     setSearchModel(config.searchModel);
     setChatModels(config.availableChatModels);
     setSearchModels(config.availableSearchModels);
     setVerifyError(null);
+    setTokenError(null);
     setImportToken('');
   }, [open, config]);
 
@@ -70,6 +85,7 @@ export function SettingsDialog({
       onSaveConfig({
         ...config,
         normApiKey: trimmed,
+        persistNormApiKey: persistKey,
         chatModel: nextChat,
         searchModel: nextSearch,
         availableChatModels: res.chatModels,
@@ -90,6 +106,7 @@ export function SettingsDialog({
     onSaveConfig({
       ...config,
       normApiKey: normKey.trim(),
+      persistNormApiKey: persistKey,
       chatModel: chatModel.trim(),
       searchModel,
       availableChatModels: chatModels,
@@ -109,15 +126,29 @@ export function SettingsDialog({
     }
   };
 
-  const handleImportToken = () => {
-    const cleaned = importToken.trim();
-    if (cleaned.length < 24) {
-      toast.error('Token must be at least 24 characters');
+  const handleImportToken = async () => {
+    const check = validateWorkspaceToken(importToken);
+    if (!check.ok) {
+      const msg =
+        check.reason === 'too_short'
+          ? t('tokenInvalidTooShort')
+          : check.reason === 'too_long'
+            ? t('tokenInvalidTooLong')
+            : t('tokenInvalidChars');
+      setTokenError(msg);
       return;
     }
-    onSwitchWorkspaceToken(cleaned);
-    setImportToken('');
-    onClose();
+    setTokenError(null);
+    setSwitchingToken(true);
+    try {
+      const ok = await onSwitchWorkspaceToken(check.token);
+      if (ok) {
+        setImportToken('');
+        onClose();
+      }
+    } finally {
+      setSwitchingToken(false);
+    }
   };
 
   const searchOptions = [
@@ -126,13 +157,15 @@ export function SettingsDialog({
   ];
 
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title={t('settingsTitle')}
-      maxWidth="max-w-lg"
-    >
+    <Dialog open={open} onClose={onClose} title={t('settingsTitle')} maxWidth="max-w-lg">
       <div className="space-y-5">
+        {storageWarning && (
+          <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{t('storageUnavailableWarning')}</span>
+          </div>
+        )}
+
         {/* Norm BYOK section */}
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
@@ -176,6 +209,38 @@ export function SettingsDialog({
           <p className="text-[11px] leading-relaxed text-[var(--muted-foreground)]">
             {t('normKeyHint')}
           </p>
+
+          {/* Explicit opt-in localStorage persistence switch (default OFF) */}
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--muted)]/35 px-3 py-2.5 space-y-1.5">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-medium leading-snug">{t('persistKeyToggle')}</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={persistKey}
+                onClick={() => setPersistKey((v) => !v)}
+                className={cn(
+                  'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer',
+                  persistKey
+                    ? 'border-[var(--foreground)] bg-[var(--foreground)]'
+                    : 'border-[var(--border)] bg-[var(--muted)]',
+                )}
+              >
+                <span
+                  className={cn(
+                    'inline-block h-3.5 w-3.5 rounded-full transition-transform',
+                    persistKey
+                      ? 'translate-x-4 bg-[var(--background)]'
+                      : 'translate-x-0.5 bg-[var(--foreground)]/70',
+                  )}
+                />
+              </button>
+            </div>
+            <p className="text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+              {t('persistKeyRisk')}
+            </p>
+          </div>
+
           {verifyError && (
             <div className="rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
               {verifyError}
@@ -242,20 +307,27 @@ export function SettingsDialog({
           <div className="flex items-center gap-2 pt-1">
             <Input
               value={importToken}
-              onChange={(e) => setImportToken(e.target.value)}
+              onChange={(e) => {
+                setImportToken(e.target.value);
+                if (tokenError) setTokenError(null);
+              }}
               placeholder={t('importWorkspaceToken')}
               className="font-mono text-xs"
             />
             <Button
               variant="secondary"
               size="sm"
-              disabled={importToken.trim().length < 24}
+              disabled={switchingToken || importToken.trim().length === 0}
               onClick={handleImportToken}
               className="shrink-0"
             >
+              {switchingToken && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {t('applyToken')}
             </Button>
           </div>
+          {tokenError && (
+            <p className="text-[11px] text-red-600 dark:text-red-400">{tokenError}</p>
+          )}
         </div>
 
         <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">

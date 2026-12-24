@@ -5,6 +5,7 @@ import {
   FileText,
   Keyboard,
   KeyRound,
+  Loader2,
   Sparkles,
   Trash2,
   X,
@@ -19,6 +20,9 @@ export function NavDrawer({
   open,
   onClose,
   documents,
+  hasMoreDocuments,
+  loadingMoreDocuments,
+  onLoadMoreDocuments,
   activeDocumentId,
   styleSampleCount,
   normConnected,
@@ -33,6 +37,9 @@ export function NavDrawer({
   open: boolean;
   onClose: () => void;
   documents: DocumentSummary[];
+  hasMoreDocuments: boolean;
+  loadingMoreDocuments: boolean;
+  onLoadMoreDocuments: () => void;
   activeDocumentId: string | null;
   styleSampleCount: number;
   normConnected: boolean;
@@ -138,6 +145,20 @@ export function NavDrawer({
                     </div>
                   );
                 })
+              )}
+              {hasMoreDocuments && (
+                <div className="pt-1.5 px-1">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    className="w-full"
+                    disabled={loadingMoreDocuments}
+                    onClick={onLoadMoreDocuments}
+                  >
+                    {loadingMoreDocuments && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {loadingMoreDocuments ? t('loadingMoreDocs') : t('loadMoreDocs')}
+                  </Button>
+                </div>
               )}
             </div>
           </div>
