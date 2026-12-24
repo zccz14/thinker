@@ -39,6 +39,7 @@ import {
   type BlockDepth,
   type BlockKind,
   type Citation,
+  type ThinkerBlock,
   type ThinkerMarkupV2,
   type WorkbenchKind,
 } from '../lib/markup';
@@ -49,8 +50,29 @@ import { NavDrawer } from '../components/NavDrawer';
 import { SettingsDialog } from '../components/SettingsDialog';
 import { StyleDialog } from '../components/StyleDrawer';
 import { ThinkerLogo } from '../components/ThinkerLogo';
+import type { AdoptBatchItem } from '../components/WorkbenchCards';
 import { WorkbenchDrawer, type WorkbenchTab } from '../components/WorkbenchDrawer';
 import { Button, Dialog, IconDropdown, cn } from '../components/ui/primitives';
+
+function defaultTabForBlock(block: ThinkerBlock | null): 'deduction' | 'research' {
+  if (block && (block.kind === 'question' || block.kind === 'open')) return 'deduction';
+  return 'research';
+}
+
+function resolveAdoptedDepth(parent: ThinkerBlock | null, targetKind: BlockKind): BlockDepth {
+  const parentDepth = parent?.depth ?? 0;
+  if (
+    parent &&
+    (parent.kind === 'question' || parent.kind === 'open') &&
+    (targetKind === 'hypothesis' || targetKind === 'breakdown' || targetKind === 'explanation')
+  ) {
+    return Math.min(parentDepth + 1, 2) as BlockDepth;
+  }
+  if (targetKind === 'evidence' || targetKind === 'breakdown' || targetKind === 'explanation') {
+    return Math.min(parentDepth + 1, 2) as BlockDepth;
+  }
+  return parentDepth;
+}
 
 export function StudioPage({
   dark,
@@ -75,11 +97,12 @@ export function StudioPage({
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
 
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
-  const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
+  const [highlightedBlockIds, setHighlightedBlockIds] = useState<Set<string>>(() => new Set());
+  const [scrollTargetBlockId, setScrollTargetBlockId] = useState<string | null>(null);
 
   const [navOpen, setNavOpen] = useState(false);
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
-  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>('research');
+  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>('deduction');
   const [workbenchEntries, setWorkbenchEntries] = useState<WorkbenchEntryRecord[]>([]);
   const [busyKind, setBusyKind] = useState<WorkbenchTab | null>(null);
 
@@ -90,6 +113,7 @@ export function StudioPage({
 
   const bootstrappedRef = useRef(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const docsQuery = useQuery({
     queryKey: ['documents', config.workspaceToken],
@@ -151,6 +175,17 @@ export function StudioPage({
         : (doc.markup.blocks[0]?.id ?? null),
     );
   }, [docQuery.data]);
+
+  const flashHighlight = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    setHighlightedBlockIds(new Set(ids));
+    setScrollTargetBlockId(ids[0]);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedBlockIds(new Set());
+      setScrollTargetBlockId(null);
+    }, 1800);
+  }, []);
 
   const flushSave = useCallback(async (): Promise<string | null> => {
     if (!activeDocId) return null;
@@ -225,15 +260,15 @@ export function StudioPage({
     return true;
   }, [config.chatModel, config.normApiKey, t]);
 
-  const handleRunResearch = useCallback(
-    async (userFocus: string) => {
-      if (!activeDocId || !anchoredBlock || !requireNormReady()) return;
+  const runResearchForBlock = useCallback(
+    async (targetBlock: ThinkerBlock, userFocus: string) => {
+      if (!activeDocId || !targetBlock.text.trim() || !requireNormReady()) return;
       if (dirty) await flushSave();
       setBusyKind('research');
       try {
         const res = await runResearchApi(config.workspaceToken, config.normApiKey, {
           documentId: activeDocId,
-          blockId: anchoredBlock.id,
+          blockId: targetBlock.id,
           model: config.chatModel,
           searchModel: config.searchModel || undefined,
           userFocus,
@@ -248,18 +283,18 @@ export function StudioPage({
         setBusyKind(null);
       }
     },
-    [activeDocId, anchoredBlock, config, dirty, flushSave, lang, markup, requireNormReady, t, title],
+    [activeDocId, config, dirty, flushSave, lang, markup, requireNormReady, t, title],
   );
 
-  const handleRunDeduce = useCallback(
-    async (userPrompt: string) => {
-      if (!activeDocId || !anchoredBlock || !requireNormReady()) return;
+  const runDeduceForBlock = useCallback(
+    async (targetBlock: ThinkerBlock, userPrompt: string) => {
+      if (!activeDocId || !targetBlock.text.trim() || !requireNormReady()) return;
       if (dirty) await flushSave();
       setBusyKind('deduction');
       try {
         const res = await runDeduceApi(config.workspaceToken, config.normApiKey, {
           documentId: activeDocId,
-          blockId: anchoredBlock.id,
+          blockId: targetBlock.id,
           model: config.chatModel,
           userPrompt,
           lang,
@@ -273,7 +308,21 @@ export function StudioPage({
         setBusyKind(null);
       }
     },
-    [activeDocId, anchoredBlock, config, dirty, flushSave, lang, markup, requireNormReady, t, title],
+    [activeDocId, config, dirty, flushSave, lang, markup, requireNormReady, t, title],
+  );
+
+  const handleRunResearch = useCallback(
+    (userFocus: string) => {
+      if (anchoredBlock) void runResearchForBlock(anchoredBlock, userFocus);
+    },
+    [anchoredBlock, runResearchForBlock],
+  );
+
+  const handleRunDeduce = useCallback(
+    (userPrompt: string) => {
+      if (anchoredBlock) void runDeduceForBlock(anchoredBlock, userPrompt);
+    },
+    [anchoredBlock, runDeduceForBlock],
   );
 
   const handleRunDialogue = useCallback(
@@ -325,6 +374,28 @@ export function StudioPage({
     }
   }, [activeDocId, config, dirty, flushSave, lang, markup, requireNormReady, t, title]);
 
+  const handleSummonWorkbench = useCallback(
+    (blockId: string, preferredTab?: 'deduction' | 'research', autoRunIfEmpty = false) => {
+      const target = markup.blocks.find((b) => b.id === blockId) ?? null;
+      const nextTab = preferredTab ?? defaultTabForBlock(target);
+      setFocusedBlockId(blockId);
+      setWorkbenchOpen(true);
+      setWorkbenchTab(nextTab);
+
+      if (!autoRunIfEmpty || !target || !target.text.trim() || busyKind !== null) return;
+      const hasExisting = workbenchEntries.some(
+        (e) => e.blockId === blockId && e.kind === nextTab,
+      );
+      if (hasExisting) return;
+      if (nextTab === 'deduction') {
+        void runDeduceForBlock(target, '');
+      } else {
+        void runResearchForBlock(target, '');
+      }
+    },
+    [busyKind, markup.blocks, runDeduceForBlock, runResearchForBlock, workbenchEntries],
+  );
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -337,7 +408,7 @@ export function StudioPage({
       if (lower === 'k' && !e.shiftKey) {
         e.preventDefault();
         setWorkbenchOpen(true);
-        if (workbenchTab === 'audit') setWorkbenchTab('research');
+        if (workbenchTab === 'audit') setWorkbenchTab(defaultTabForBlock(anchoredBlock));
       } else if (lower === 'r' && e.shiftKey) {
         e.preventDefault();
         setWorkbenchOpen(true);
@@ -357,7 +428,7 @@ export function StudioPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [workbenchOpen, workbenchTab]);
+  }, [anchoredBlock, workbenchOpen, workbenchTab]);
 
   const handleUpdateBlockText = (blockId: string, nextText: string) => {
     setMarkup((prev) => ({
@@ -389,6 +460,20 @@ export function StudioPage({
     setDirty(true);
   };
 
+  const handleMoveBlock = (blockId: string, direction: 'up' | 'down') => {
+    setMarkup((prev) => {
+      const idx = prev.blocks.findIndex((b) => b.id === blockId);
+      if (idx === -1) return prev;
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.blocks.length) return prev;
+      const nextBlocks = [...prev.blocks];
+      const [moved] = nextBlocks.splice(idx, 1);
+      nextBlocks.splice(targetIdx, 0, moved);
+      return { ...prev, blocks: nextBlocks };
+    });
+    setDirty(true);
+  };
+
   const handleInsertBlockBelow = (
     afterBlockId: string,
     kind: BlockKind = 'explanation',
@@ -414,29 +499,48 @@ export function StudioPage({
     setDirty(true);
   };
 
+  const handleAdoptBatch = (
+    items: AdoptBatchItem[],
+    workbenchKind: WorkbenchKind,
+    targetKind: BlockKind,
+  ) => {
+    const cleanItems = items.filter((it) => it.text.trim().length > 0);
+    if (cleanItems.length === 0) return;
+
+    const targetDepth = resolveAdoptedDepth(anchoredBlock, targetKind);
+    const adoptedBlocks = cleanItems.map((it) =>
+      createAdoptedAiBlock(it.text.trim(), workbenchKind, targetKind, targetDepth, it.sources),
+    );
+
+    setMarkup((prev) => {
+      const idx = focusedBlockId ? prev.blocks.findIndex((b) => b.id === focusedBlockId) : -1;
+      const nextBlocks = [...prev.blocks];
+      nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, ...adoptedBlocks);
+      return { ...prev, blocks: nextBlocks };
+    });
+
+    const firstId = adoptedBlocks[0].id;
+    setFocusedBlockId(firstId);
+    flashHighlight(adoptedBlocks.map((b) => b.id));
+    setDirty(true);
+
+    if (targetKind === 'hypothesis') {
+      setWorkbenchTab('research');
+      toast.success(`${adoptedBlocks.length} ${t('adoptedHypothesesBatchToast')}`);
+    } else if (targetKind === 'evidence') {
+      toast.success(`${adoptedBlocks.length} ${t('adoptedEvidenceBatchToast')}`);
+    } else {
+      toast.success(t('adoptedToast'));
+    }
+  };
+
   const handleAdoptSnippet = (
     text: string,
     workbenchKind: WorkbenchKind,
     targetKind: BlockKind,
     sources?: Citation[],
   ) => {
-    const parentDepth = anchoredBlock?.depth ?? 0;
-    const targetDepth: BlockDepth =
-      targetKind === 'evidence' || targetKind === 'breakdown' || targetKind === 'explanation'
-        ? (Math.min(parentDepth + 1, 2) as BlockDepth)
-        : parentDepth;
-    const adopted = createAdoptedAiBlock(text, workbenchKind, targetKind, targetDepth, sources);
-    setMarkup((prev) => {
-      const idx = focusedBlockId ? prev.blocks.findIndex((b) => b.id === focusedBlockId) : -1;
-      const nextBlocks = [...prev.blocks];
-      nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, adopted);
-      return { ...prev, blocks: nextBlocks };
-    });
-    setFocusedBlockId(adopted.id);
-    setHighlightedBlockId(adopted.id);
-    setTimeout(() => setHighlightedBlockId((c) => (c === adopted.id ? null : c)), 1800);
-    setDirty(true);
-    toast.success(t('adoptedToast'));
+    handleAdoptBatch([{ text, sources }], workbenchKind, targetKind);
   };
 
   const handleSaveAsOpen = (text: string) => {
@@ -448,8 +552,7 @@ export function StudioPage({
       return { ...prev, blocks: nextBlocks };
     });
     setFocusedBlockId(openNode.id);
-    setHighlightedBlockId(openNode.id);
-    setTimeout(() => setHighlightedBlockId((c) => (c === openNode.id ? null : c)), 1800);
+    flashHighlight([openNode.id]);
     setDirty(true);
     toast.success(t('savedAsOpenToast'));
   };
@@ -457,8 +560,7 @@ export function StudioPage({
   const handleJumpToBlock = (blockId: string) => {
     if (!markup.blocks.some((b) => b.id === blockId)) return;
     setFocusedBlockId(blockId);
-    setHighlightedBlockId(blockId);
-    setTimeout(() => setHighlightedBlockId((c) => (c === blockId ? null : c)), 1800);
+    flashHighlight([blockId]);
   };
 
   const handleNewEssay = async () => {
@@ -578,7 +680,7 @@ export function StudioPage({
               if (workbenchOpen && workbenchTab !== 'audit') setWorkbenchOpen(false);
               else {
                 setWorkbenchOpen(true);
-                if (workbenchTab === 'audit') setWorkbenchTab('research');
+                setWorkbenchTab(defaultTabForBlock(anchoredBlock));
               }
             }}
             title={`${t('openWorkbench')} (⌘K)`}
@@ -671,7 +773,8 @@ export function StudioPage({
             subtitle={subtitle}
             blocks={markup.blocks}
             focusedBlockId={focusedBlockId}
-            highlightedBlockId={highlightedBlockId}
+            highlightedBlockIds={highlightedBlockIds}
+            scrollTargetBlockId={scrollTargetBlockId}
             workbenchCountByBlock={workbenchCountByBlock}
             onChangeTitle={(v) => {
               setTitle(v);
@@ -685,13 +788,10 @@ export function StudioPage({
             onUpdateBlockText={handleUpdateBlockText}
             onUpdateBlockKind={handleUpdateBlockKind}
             onUpdateBlockDepth={handleUpdateBlockDepth}
+            onMoveBlock={handleMoveBlock}
             onInsertBlockBelow={handleInsertBlockBelow}
             onDeleteBlock={handleDeleteBlock}
-            onSummonWorkbench={(blockId) => {
-              setFocusedBlockId(blockId);
-              setWorkbenchOpen(true);
-              if (workbenchTab === 'audit') setWorkbenchTab('research');
-            }}
+            onSummonWorkbench={handleSummonWorkbench}
           />
         </main>
 
@@ -710,6 +810,7 @@ export function StudioPage({
           onRunDialogue={handleRunDialogue}
           onRunAudit={handleRunAudit}
           onAdoptSnippet={handleAdoptSnippet}
+          onAdoptBatch={handleAdoptBatch}
           onSaveAsOpen={handleSaveAsOpen}
           onJumpToBlock={handleJumpToBlock}
         />

@@ -15,8 +15,10 @@ export interface EvidenceCard {
   headline: string;
   dataPoint: string;
   analysis: string;
+  adoptText: string;
   sourceTitle: string;
   sourceUrl: string;
+  sourceExcerpt?: string;
 }
 
 export interface ResearchPayload {
@@ -34,6 +36,7 @@ export interface ResearchPayload {
 
 export interface DeductionBranch {
   id: string;
+  axis: string;
   title: string;
   hypothesis: string;
   reasoningChain: string[];
@@ -402,7 +405,7 @@ export function buildResearchSynthesisMessages(options: {
   lang: ContentLanguage;
 }): ChatMessage[] {
   const styleBlock = formatStyleCalibration(options.styleSamples, options.lang);
-  const topSources = options.sources.slice(0, 8);
+  const topSources = options.sources.slice(0, 10);
 
   if (options.lang === 'zh') {
     const sourcesText =
@@ -411,7 +414,7 @@ export function buildResearchSynthesisMessages(options: {
         : topSources
             .map(
               (s, idx) =>
-                `[${idx + 1}] 标题：${s.title ?? '（无标题）'}\nURL：${s.url}\n摘要：${(s.snippet ?? '（无摘要）').slice(0, 280)}`,
+                `[${idx + 1}] 标题：${s.title ?? '（无标题）'}\nURL：${s.url}\n摘要：${(s.snippet ?? '（无摘要）').slice(0, 420)}`,
             )
             .join('\n\n');
 
@@ -419,18 +422,18 @@ export function buildResearchSynthesisMessages(options: {
       {
         role: 'system',
         content: [
-          '你是 Thinker 的联网求证核验器。用事实和数据直接检验论断，不迎合、不废话。',
+          '你是 Thinker 的联网求证核验器。用事实和数据直接检验论断，列出可供作者逐条深度阅读并多选入文的证据卡片，不迎合、不废话。',
           PLAIN_LANGUAGE_DISCIPLINE_ZH,
           '硬规则与篇幅上限：',
           '1. 全部字段必须使用简体中文（专有名词/引用原文除外）。',
           '2. evidenceCards 中的每个 sourceUrl 必须原样复制自下方「实时搜索来源」，严禁编造链接。',
           '3. verdictSummary 严格控制在 1–2 句短话（不超过 90 字），直接给核验结论。',
-          '4. evidenceCards 仅保留最关键的 2–4 条；每条 headline ≤ 28 字、dataPoint ≤ 45 字、analysis 为 1 句短评（≤ 55 字）。',
+          '4. evidenceCards 输出 3–6 条（若来源少于 3 条则按实际来源数输出），尽量覆盖不同来源与维度（佐证、反例/证伪、适用边界），方便作者深度阅读后多选挑选；每条 headline ≤ 30 字、dataPoint ≤ 55 字、analysis 为 1–2 句精炼判读（≤ 85 字）、adoptText 为 1–2 句可直接采纳进文章的朴素证据陈述（≤ 95 字）。',
           '5. blindSpots 最多 3 条、followUpQuestions 最多 2 条，每条 1 句短话。',
-          '6. candidateSnippet 为 1–2 句最朴素的事实陈述（≤ 90 字），供作者按需采纳为证据节点。',
+          '6. candidateSnippet 为 1–2 句综合事实陈述（≤ 95 字），供作者整体快速采纳。',
           styleBlock,
           '只输出严格 JSON：',
-          '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
+          '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"adoptText":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
         ]
           .filter(Boolean)
           .join('\n\n'),
@@ -453,7 +456,7 @@ export function buildResearchSynthesisMessages(options: {
       : topSources
           .map(
             (s, idx) =>
-              `[${idx + 1}] Title: ${s.title ?? '(untitled)'}\nURL: ${s.url}\nSnippet: ${(s.snippet ?? '(no snippet)').slice(0, 280)}`,
+              `[${idx + 1}] Title: ${s.title ?? '(untitled)'}\nURL: ${s.url}\nSnippet: ${(s.snippet ?? '(no snippet)').slice(0, 420)}`,
           )
           .join('\n\n');
 
@@ -461,18 +464,18 @@ export function buildResearchSynthesisMessages(options: {
     {
       role: 'system',
       content: [
-        'You are Thinker’s empirical proof verifier. Pressure-test the claim with hard evidence; never flatter.',
+        'You are Thinker’s empirical proof verifier. Pressure-test the claim with hard evidence and produce a pickable list of distinct, verifiable evidence cards for the author to inspect deeply and multi-select into the proof; never flatter.',
         PLAIN_LANGUAGE_DISCIPLINE,
         'HARD RULES & LENGTH BUDGETS:',
         '1. Respond strictly in concise, plain English.',
         '2. Every sourceUrl in evidenceCards MUST be copied verbatim from PROVIDED LIVE WEB SOURCES. Never invent a URL.',
         '3. verdictSummary: 1–2 short sentences MAX (<= 40 words). Direct verdict only.',
-        '4. evidenceCards: 2–4 sharpest items ONLY. Per card: headline <= 12 words, dataPoint <= 20 words, analysis = 1 short sentence (<= 25 words).',
+        '4. evidenceCards: 3–6 distinct items (or as many as distinct live sources allow), spanning supporting data, counterexamples, and boundary conditions. Per card: headline <= 14 words, dataPoint <= 24 words, analysis = 1–2 tight sentences (<= 38 words), adoptText = 1–2 plain factual sentences ready to adopt directly as an Evidence node (<= 42 words).',
         '5. blindSpots: max 3 short bullets; followUpQuestions: max 2 short questions.',
-        '6. candidateSnippet: 1–2 plain factual sentences (<= 40 words) the author can adopt as an Evidence node.',
+        '6. candidateSnippet: 1–2 plain factual summary sentences (<= 42 words).',
         styleBlock,
         'Output ONLY strict JSON:',
-        '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
+        '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"adoptText":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
       ]
         .filter(Boolean)
         .join('\n\n'),
@@ -499,7 +502,7 @@ export function verifyEvidenceCards(
 
   const out: EvidenceCard[] = [];
   for (const item of rawCards) {
-    if (out.length >= 4) break;
+    if (out.length >= 6) break;
     if (!item || typeof item !== 'object') continue;
     const c = item as Record<string, unknown>;
     const rawUrl = typeof c.sourceUrl === 'string' ? c.sourceUrl.trim() : '';
@@ -510,23 +513,38 @@ export function verifyEvidenceCards(
       c.verdict === 'supports' || c.verdict === 'challenges' || c.verdict === 'nuances'
         ? c.verdict
         : 'nuances';
+    const headline = clampText(
+      typeof c.headline === 'string' && c.headline.trim()
+        ? c.headline
+        : (matched.title ?? rawUrl),
+      120,
+    );
+    const dataPoint = clampText(typeof c.dataPoint === 'string' ? c.dataPoint : '', 180);
+    const analysis = clampText(typeof c.analysis === 'string' ? c.analysis : '', 280);
+    const fallbackAdopt = dataPoint ? `${headline}（${dataPoint}）` : headline;
+    const adoptText = clampText(
+      typeof c.adoptText === 'string' && c.adoptText.trim() ? c.adoptText : fallbackAdopt,
+      260,
+    );
+    const sourceExcerpt =
+      typeof matched.snippet === 'string' && matched.snippet.trim()
+        ? clampText(matched.snippet, 600)
+        : undefined;
+
     out.push({
       verdict,
-      headline: clampText(
-        typeof c.headline === 'string' && c.headline.trim()
-          ? c.headline
-          : (matched.title ?? rawUrl),
-        110,
-      ),
-      dataPoint: clampText(typeof c.dataPoint === 'string' ? c.dataPoint : '', 160),
-      analysis: clampText(typeof c.analysis === 'string' ? c.analysis : '', 200),
+      headline,
+      dataPoint,
+      analysis,
+      adoptText,
       sourceTitle: clampText(
         typeof c.sourceTitle === 'string' && c.sourceTitle.trim()
           ? c.sourceTitle
           : (matched.title ?? rawUrl),
-        90,
+        100,
       ),
       sourceUrl: matched.url,
+      ...(sourceExcerpt ? { sourceExcerpt } : {}),
     });
   }
   return out;
@@ -541,23 +559,28 @@ export function buildDeductionMessages(options: {
   lang: ContentLanguage;
 }): ChatMessage[] {
   const styleBlock = formatStyleCalibration(options.styleSamples, options.lang);
+  const isQuestionLike = options.block.kind === 'question' || options.block.kind === 'open';
 
   if (options.lang === 'zh') {
+    const taskLead = isQuestionLike
+      ? '你是 Thinker 的正交猜想生成器。围绕作者提出的「问题」，从彼此正交、独立的不同解释维度快速生成 3–4 个可供作者判断并多选采纳的候选「猜想」（A/B/C/D）。'
+      : '你是 Thinker 的严谨逻辑推演引擎。针对当前锚定节点，从 3–4 个彼此正交或互斥的维度展开可供作者多选采纳的候选猜想与拆解路径。';
+
     return [
       {
         role: 'system',
         content: [
-          '你是 Thinker 的严谨逻辑推演引擎。把当前节点当作数学命题或开放问题，展开正交、互斥的推演分支。',
+          taskLead,
           PLAIN_LANGUAGE_DISCIPLINE_ZH,
           '硬规则与篇幅上限：',
           '1. 全部字段必须使用简洁朴素的简体中文。',
-          '2. coreTension 与 framingNote 各限 1 句短话（≤ 60 字）。',
-          '3. 输出 3 个真正正交或互斥的分支（branches），绝不同义反复。',
-          '4. 每个分支保持极简：hypothesis 1 句（≤ 70 字）、reasoningChain 2–3 条短步（每步 ≤ 45 字）、assumptions 1–2 条、blindSpot 1 句、falsificationTest 1 句、candidateSnippet 1–2 句朴素表述（≤ 85 字）。',
+          '2. coreTension 与 framingNote 各限 1 句短话（≤ 60 字），点明问题的核心张力与划分正交维度的标准。',
+          '3. 输出 3–4 个真正正交或互斥的分支（branches），每条必须标注简短的 axis（正交维度标签，≤ 12 字，如「激励结构」「技术瓶颈」「制度约束」「认知成本」），绝不同义反复。',
+          '4. 每个分支保持极简且可直接判断：title ≤ 20 字、hypothesis 1 句核心猜想（≤ 75 字）、reasoningChain 2–3 条短步（每步 ≤ 45 字）、assumptions 1–2 条、blindSpot 1 句、falsificationTest 1 句、candidateSnippet 1–2 句可直接采纳进正文作为「猜想」节点的朴素表述（≤ 90 字）。',
           '5. missingVariables 最多 3 条（每条 1 句）。',
           styleBlock,
           '只输出严格 JSON：',
-          '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
+          '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "axis": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
         ]
           .filter(Boolean)
           .join('\n\n'),
@@ -568,29 +591,32 @@ export function buildDeductionMessages(options: {
           formatProofContext(options.title, options.markup, options.block.id, 'zh'),
           `\n当前锚定节点（${options.block.kind}）：\n${options.block.text}`,
           options.userPrompt.trim()
-            ? `\n作者指定的推演约束：${options.userPrompt.trim()}`
-            : '\n请为该节点展开 3 条互斥或正交的简明逻辑分支。',
+            ? `\n作者指定的正交维度或约束：${options.userPrompt.trim()}`
+            : '\n请生成 3–4 个彼此正交、可供判断与多选采纳的候选猜想（A/B/C/D）。',
         ].join('\n'),
       },
     ];
   }
 
+  const taskLead = isQuestionLike
+    ? 'You are Thinker’s orthogonal hypothesis generator. Given the author’s Question, derive 3–4 genuinely orthogonal candidate Hypotheses (A/B/C/D) across independent explanatory axes so the author can evaluate and multi-select which ones to adopt into the proof.'
+    : 'You are Thinker’s rigorous logical deduction engine. Treat the author’s node like a theorem and derive 3–4 truly orthogonal or mutually exclusive candidate paths for the author to evaluate and multi-select.';
+
   return [
     {
       role: 'system',
       content: [
-        'You are Thinker’s rigorous logical deduction engine.',
-        'Treat the author’s node like a theorem or open problem and derive a MECE set of contrasting logical paths BEFORE anything enters the proof.',
+        taskLead,
         PLAIN_LANGUAGE_DISCIPLINE,
         'HARD RULES & LENGTH BUDGETS:',
         '1. Respond strictly in concise, plain English.',
-        '2. coreTension & framingNote: 1 crisp sentence each (<= 25 words).',
-        '3. Produce 3 truly orthogonal or mutually exclusive branches—never cosmetic rewordings.',
-        '4. Keep every branch tight: hypothesis <= 25 words, reasoningChain = 2–3 short steps (<= 18 words each), assumptions = 1–2 items, blindSpot = 1 sentence, falsificationTest = 1 sentence, candidateSnippet = 1–2 plain sentences (<= 35 words).',
+        '2. coreTension & framingNote: 1 crisp sentence each (<= 25 words), stating the central tension and the orthogonal partition rule.',
+        '3. Produce 3–4 truly orthogonal or mutually exclusive branches—never cosmetic rewordings. Every branch MUST include a short `axis` label (<= 4 words, e.g., "Incentive Structure", "Technical Bottleneck", "Demand Elasticity").',
+        '4. Keep every branch sharp and selectable: title <= 8 words, hypothesis <= 28 words, reasoningChain = 2–3 short steps (<= 18 words each), assumptions = 1–2 items, blindSpot = 1 sentence, falsificationTest = 1 sentence, candidateSnippet = 1–2 plain sentences ready to adopt as a Hypothesis node (<= 38 words).',
         '5. missingVariables: max 3 crisp items.',
         styleBlock,
         'Output ONLY strict JSON:',
-        '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
+        '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "axis": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
       ]
         .filter(Boolean)
         .join('\n\n'),
@@ -602,7 +628,7 @@ export function buildDeductionMessages(options: {
         `\nTARGET NODE (${options.block.kind}):\n${options.block.text}`,
         options.userPrompt.trim()
           ? `\nAuthor’s deduction constraint: ${options.userPrompt.trim()}`
-          : '\nDerive 3 concise, contrasting logical branches for this node.',
+          : '\nDerive 3–4 orthogonal candidate hypotheses (A/B/C/D) the author can judge and multi-select.',
       ].join('\n'),
     },
   ];

@@ -75,7 +75,7 @@ export function App() {
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </HashRouter>
-        <Toaster position="bottom-right" richColors={false} />
+        <Toaster position="bottom-left" richColors={false} />
       </I18nContext.Provider>
     </QueryClientProvider>
   );

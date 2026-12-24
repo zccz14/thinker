@@ -1,13 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
   Check,
-  ChevronDown,
-  ChevronUp,
   CircleDashed,
   Copy,
-  ExternalLink,
   GitBranch,
   Globe,
   Loader2,
@@ -28,107 +25,21 @@ import {
   type WorkbenchKind,
 } from '../lib/markup';
 import { Badge, Button, Textarea, cn } from './ui/primitives';
+import {
+  CollapsibleText,
+  EvidenceSelectCard,
+  HypothesisSelectCard,
+  resolveBranchAdoptText,
+  resolveEvidenceAdoptText,
+  type AdoptBatchItem,
+  type AuditIssue,
+  type DeductionPayload,
+  type DialoguePayload,
+  type ResearchPayload,
+  type StructureAuditPayload,
+} from './WorkbenchCards';
 
-export type WorkbenchTab = 'research' | 'deduction' | 'dialogue' | 'audit';
-
-interface EvidenceCard {
-  verdict: 'supports' | 'challenges' | 'nuances';
-  headline: string;
-  dataPoint: string;
-  analysis: string;
-  sourceTitle: string;
-  sourceUrl: string;
-}
-
-interface ResearchPayload {
-  queries: string[];
-  searchModelUsed: string | null;
-  searchWarning?: string;
-  verdictSummary: string;
-  confidence: 'high' | 'medium' | 'low';
-  evidenceCards: EvidenceCard[];
-  blindSpots: string[];
-  followUpQuestions: string[];
-  candidateSnippet: string;
-  rawSourcesCount: number;
-}
-
-interface DeductionBranch {
-  id: string;
-  title: string;
-  hypothesis: string;
-  reasoningChain: string[];
-  assumptions: string[];
-  blindSpot: string;
-  falsificationTest: string;
-  candidateSnippet: string;
-}
-
-interface DeductionPayload {
-  coreTension: string;
-  framingNote: string;
-  branches: DeductionBranch[];
-  missingVariables: string[];
-}
-
-interface DialoguePayload {
-  userMessage: string;
-  reply: string;
-  candidateSnippet: string | null;
-  sharpQuestion: string;
-}
-
-interface AuditIssue {
-  blockId: string;
-  section: string;
-  severity: 'high' | 'medium' | 'low';
-  issue: string;
-  suggestion: string;
-}
-
-interface StructureAuditPayload {
-  overallSummary: string;
-  thesisClarity: 'sharp' | 'mixed' | 'diffuse';
-  argumentSplits: AuditIssue[];
-  balanceIssues: AuditIssue[];
-  unsupportedClaims: AuditIssue[];
-  nextActions: string[];
-}
-
-function CollapsibleText({
-  text,
-  className,
-  threshold = 220,
-  expandLabel,
-  collapseLabel,
-}: {
-  text: string;
-  className?: string;
-  threshold?: number;
-  expandLabel: string;
-  collapseLabel: string;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const cjkCount = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
-  const visualLength = text.length + cjkCount;
-  const needsClamp = visualLength > threshold || text.split('\n').length > 4;
-  if (!needsClamp) {
-    return <p className={className}>{text}</p>;
-  }
-  return (
-    <div className="space-y-1">
-      <p className={cn(className, !expanded && 'line-clamp-4')}>{text}</p>
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
-      >
-        {expanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-        {expanded ? collapseLabel : expandLabel}
-      </button>
-    </div>
-  );
-}
+export type WorkbenchTab = 'deduction' | 'research' | 'dialogue' | 'audit';
 
 export function WorkbenchDrawer({
   open,
@@ -145,6 +56,7 @@ export function WorkbenchDrawer({
   onRunDialogue,
   onRunAudit,
   onAdoptSnippet,
+  onAdoptBatch,
   onSaveAsOpen,
   onJumpToBlock,
 }: {
@@ -170,6 +82,11 @@ export function WorkbenchDrawer({
     targetKind: BlockKind,
     sources?: Citation[],
   ) => void;
+  onAdoptBatch: (
+    items: AdoptBatchItem[],
+    workbenchKind: WorkbenchKind,
+    targetKind: BlockKind,
+  ) => void;
   onSaveAsOpen: (text: string) => void;
   onJumpToBlock: (blockId: string) => void;
 }) {
@@ -178,19 +95,25 @@ export function WorkbenchDrawer({
   const [deducePrompt, setDeducePrompt] = useState('');
   const [dialogueInput, setDialogueInput] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [expandedBranches, setExpandedBranches] = useState<Record<string, boolean>>({});
+  const [selectedBranchKeys, setSelectedBranchKeys] = useState<Record<string, boolean>>({});
+  const [selectedEvidenceKeys, setSelectedEvidenceKeys] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setSelectedBranchKeys({});
+    setSelectedEvidenceKeys({});
+  }, [anchoredBlock?.id]);
 
   const blockEntries = useMemo(() => {
     if (!anchoredBlock) return [];
     return entries.filter((e) => e.blockId === anchoredBlock.id);
   }, [entries, anchoredBlock]);
 
-  const researchEntries = useMemo(
-    () => blockEntries.filter((e) => e.kind === 'research'),
-    [blockEntries],
-  );
   const deductionEntries = useMemo(
     () => blockEntries.filter((e) => e.kind === 'deduction'),
+    [blockEntries],
+  );
+  const researchEntries = useMemo(
+    () => blockEntries.filter((e) => e.kind === 'research'),
     [blockEntries],
   );
   const dialogueEntries = useMemo(
@@ -201,6 +124,49 @@ export function WorkbenchDrawer({
     () => entries.filter((e) => e.kind === 'audit'),
     [entries],
   );
+
+  const selectedBranches = useMemo(() => {
+    const out: AdoptBatchItem[] = [];
+    for (const entry of deductionEntries) {
+      const p = entry.payload as DeductionPayload;
+      for (let i = 0; i < (p.branches ?? []).length; i += 1) {
+        const br = p.branches[i];
+        const key = `${entry.id}:${br.id || i}`;
+        if (selectedBranchKeys[key]) {
+          const text = resolveBranchAdoptText(br);
+          if (text) out.push({ text });
+        }
+      }
+    }
+    return out;
+  }, [deductionEntries, selectedBranchKeys]);
+
+  const selectedEvidence = useMemo(() => {
+    const out: AdoptBatchItem[] = [];
+    for (const entry of researchEntries) {
+      const p = entry.payload as ResearchPayload;
+      for (let i = 0; i < (p.evidenceCards ?? []).length; i += 1) {
+        const card = p.evidenceCards[i];
+        const key = `${entry.id}:${i}`;
+        if (selectedEvidenceKeys[key]) {
+          const text = resolveEvidenceAdoptText(card);
+          if (text) {
+            out.push({
+              text,
+              sources: [
+                {
+                  title: card.sourceTitle,
+                  url: card.sourceUrl,
+                  snippet: card.dataPoint || card.sourceExcerpt?.slice(0, 180),
+                },
+              ],
+            });
+          }
+        }
+      }
+    }
+    return out;
+  }, [researchEntries, selectedEvidenceKeys]);
 
   if (!open) return null;
 
@@ -227,9 +193,45 @@ export function WorkbenchDrawer({
     setDialogueInput('');
   };
 
+  const toggleBranchKey = (key: string) =>
+    setSelectedBranchKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  const toggleEvidenceKey = (key: string) =>
+    setSelectedEvidenceKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+
+  const selectAllBranchesInEntry = (entry: WorkbenchEntryRecord) => {
+    const p = entry.payload as DeductionPayload;
+    const next: Record<string, boolean> = { ...selectedBranchKeys };
+    (p.branches ?? []).forEach((br, idx) => {
+      next[`${entry.id}:${br.id || idx}`] = true;
+    });
+    setSelectedBranchKeys(next);
+  };
+
+  const selectAllEvidenceInEntry = (entry: WorkbenchEntryRecord) => {
+    const p = entry.payload as ResearchPayload;
+    const next: Record<string, boolean> = { ...selectedEvidenceKeys };
+    (p.evidenceCards ?? []).forEach((_, idx) => {
+      next[`${entry.id}:${idx}`] = true;
+    });
+    setSelectedEvidenceKeys(next);
+  };
+
+  const handleAdoptSelectedBranches = (targetKind: BlockKind) => {
+    if (selectedBranches.length === 0) return;
+    onAdoptBatch(selectedBranches, 'deduction', targetKind);
+    setSelectedBranchKeys({});
+  };
+
+  const handleAdoptSelectedEvidence = () => {
+    if (selectedEvidence.length === 0) return;
+    onAdoptBatch(selectedEvidence, 'research', 'evidence');
+    setSelectedEvidenceKeys({});
+  };
+
   const tabs: Array<{ id: WorkbenchTab; label: string; icon: React.ReactNode }> = [
-    { id: 'research', label: t('tabResearch'), icon: <Globe className="h-3.5 w-3.5" /> },
     { id: 'deduction', label: t('tabDeduce'), icon: <GitBranch className="h-3.5 w-3.5" /> },
+    { id: 'research', label: t('tabResearch'), icon: <Globe className="h-3.5 w-3.5" /> },
     { id: 'dialogue', label: t('tabDialogue'), icon: <MessageSquare className="h-3.5 w-3.5" /> },
     { id: 'audit', label: t('tabAudit'), icon: <Scale className="h-3.5 w-3.5" /> },
   ];
@@ -277,7 +279,7 @@ export function WorkbenchDrawer({
   );
 
   return (
-    <aside className="fixed inset-y-0 right-0 z-30 flex w-full flex-col border-l border-[var(--border)] bg-[var(--sidebar)] shadow-xl sm:w-[440px] lg:static lg:z-10 lg:w-[430px] lg:shrink-0 lg:shadow-none">
+    <aside className="fixed inset-y-0 right-0 z-30 flex w-full flex-col border-l border-[var(--border)] bg-[var(--sidebar)] shadow-xl sm:w-[460px] lg:static lg:z-10 lg:w-[450px] lg:shrink-0 lg:shadow-none">
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-3">
         <div className="flex items-center gap-1 overflow-x-auto">
@@ -325,7 +327,137 @@ export function WorkbenchDrawer({
 
       {/* Body */}
       <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
-        {/* RESEARCH TAB */}
+        {/* DEDUCTION / ORTHOGONAL HYPOTHESES TAB */}
+        {activeTab === 'deduction' && (
+          <>
+            <div className="space-y-2">
+              <Textarea
+                value={deducePrompt}
+                onChange={(e) => setDeducePrompt(e.target.value)}
+                placeholder={t('deducePromptPlaceholder')}
+                className="min-h-[60px] bg-[var(--background)] text-xs"
+              />
+              <Button
+                className="w-full"
+                size="sm"
+                disabled={!anchoredBlock?.text.trim() || busyKind !== null}
+                onClick={() => onRunDeduce(deducePrompt)}
+              >
+                {busyKind === 'deduction' ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    {t('runningDeduce')}
+                  </>
+                ) : (
+                  <>
+                    <GitBranch className="h-3.5 w-3.5" />
+                    {t('runDeduce')}
+                  </>
+                )}
+              </Button>
+              <p className="text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+                {t('hypothesesFlowHint')}
+              </p>
+            </div>
+
+            {deductionEntries.length === 0 ? (
+              <p className="rounded-lg border border-dashed border-[var(--border)] p-4 text-xs leading-relaxed text-[var(--muted-foreground)]">
+                {t('noWorkbenchHistory')}
+              </p>
+            ) : (
+              deductionEntries.map((entry) => {
+                const p = entry.payload as DeductionPayload;
+                return (
+                  <div key={entry.id} className="space-y-3">
+                    <div className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-1.5">
+                      <div className="flex items-center justify-between text-[10px] text-[var(--muted-foreground)]">
+                        <span className="font-semibold uppercase tracking-wider">
+                          {t('coreTension')}
+                        </span>
+                        <span className="font-mono">
+                          {entry.model} · {formatCostUsd(entry.costNanos)} ·{' '}
+                          {formatShortTime(entry.createdAt, lang)}
+                        </span>
+                      </div>
+                      <CollapsibleText
+                        text={p.coreTension}
+                        className="text-xs font-medium leading-relaxed whitespace-pre-wrap"
+                        expandLabel={t('expandText')}
+                        collapseLabel={t('collapseText')}
+                      />
+                      {p.framingNote && (
+                        <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
+                          {p.framingNote}
+                        </p>
+                      )}
+                      {p.branches && p.branches.length > 1 && (
+                        <div className="flex items-center justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => selectAllBranchesInEntry(entry)}
+                            className="text-[11px] font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] underline decoration-[var(--border)] underline-offset-2 cursor-pointer"
+                          >
+                            {t('selectAll')}
+                          </button>
+                          {selectedBranches.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedBranchKeys({})}
+                              className="text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
+                            >
+                              {t('clearSelection')}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {p.branches?.map((br, idx) => {
+                      const key = `${entry.id}:${br.id || idx}`;
+                      return (
+                        <HypothesisSelectCard
+                          key={key}
+                          index={idx}
+                          branch={br}
+                          selected={Boolean(selectedBranchKeys[key])}
+                          copied={copiedId === key}
+                          onToggleSelect={() => toggleBranchKey(key)}
+                          onAdoptSingle={(text, targetKind) =>
+                            onAdoptSnippet(text, 'deduction', targetKind)
+                          }
+                          onCopy={(text) => copyText(key, text)}
+                        />
+                      );
+                    })}
+
+                    {p.missingVariables && p.missingVariables.length > 0 && (
+                      <div className="rounded-lg border border-dashed border-[var(--border)] p-3 text-xs space-y-1.5">
+                        <div className="font-medium text-[var(--muted-foreground)]">
+                          {t('missingVariables')}
+                        </div>
+                        {p.missingVariables.map((v, i) => (
+                          <div key={i} className="flex items-start justify-between gap-2">
+                            <span className="text-[var(--muted-foreground)] leading-relaxed">{v}</span>
+                            <button
+                              type="button"
+                              onClick={() => onSaveAsOpen(v)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--accent)] cursor-pointer"
+                            >
+                              <CircleDashed className="h-3 w-3" />
+                              {t('saveAsOpen')}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </>
+        )}
+
+        {/* RESEARCH / DEEP-READ EVIDENCE LIST TAB */}
         {activeTab === 'research' && (
           <>
             <div className="space-y-2">
@@ -333,7 +465,7 @@ export function WorkbenchDrawer({
                 value={researchFocus}
                 onChange={(e) => setResearchFocus(e.target.value)}
                 placeholder={t('researchFocusPlaceholder')}
-                className="min-h-[64px] bg-[var(--background)] text-xs"
+                className="min-h-[60px] bg-[var(--background)] text-xs"
               />
               <Button
                 className="w-full"
@@ -353,6 +485,9 @@ export function WorkbenchDrawer({
                   </>
                 )}
               </Button>
+              <p className="text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+                {t('evidenceFlowHint')}
+              </p>
             </div>
 
             {researchEntries.length === 0 ? (
@@ -414,40 +549,42 @@ export function WorkbenchDrawer({
 
                     {p.evidenceCards && p.evidenceCards.length > 0 && (
                       <div className="space-y-2">
-                        {p.evidenceCards.map((card, idx) => (
-                          <div
-                            key={idx}
-                            className="space-y-1.5 rounded-lg border border-[var(--border)] bg-[var(--sidebar)] p-2.5 text-xs"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <Badge
-                                variant={card.verdict === 'challenges' ? 'destructive' : 'outline'}
+                        {p.evidenceCards.length > 1 && (
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => selectAllEvidenceInEntry(entry)}
+                              className="text-[11px] font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] underline decoration-[var(--border)] underline-offset-2 cursor-pointer"
+                            >
+                              {t('selectAll')}
+                            </button>
+                            {selectedEvidence.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedEvidenceKeys({})}
+                                className="text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
                               >
-                                {t(`verdict_${card.verdict}` as DictKey)}
-                              </Badge>
-                              <a
-                                href={card.sourceUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex max-w-[200px] items-center gap-1 truncate text-[11px] text-[var(--muted-foreground)] underline decoration-[var(--border)] underline-offset-2 hover:text-[var(--foreground)]"
-                              >
-                                <span className="truncate">{card.sourceTitle}</span>
-                                <ExternalLink className="h-2.5 w-2.5 shrink-0" />
-                              </a>
-                            </div>
-                            <div className="font-medium leading-snug">{card.headline}</div>
-                            {card.dataPoint && (
-                              <div className="rounded bg-[var(--background)] px-2 py-1 font-mono text-[11px]">
-                                {card.dataPoint}
-                              </div>
-                            )}
-                            {card.analysis && (
-                              <p className="leading-relaxed text-[var(--muted-foreground)]">
-                                {card.analysis}
-                              </p>
+                                {t('clearSelection')}
+                              </button>
                             )}
                           </div>
-                        ))}
+                        )}
+                        {p.evidenceCards.map((card, idx) => {
+                          const key = `${entry.id}:${idx}`;
+                          return (
+                            <EvidenceSelectCard
+                              key={key}
+                              card={card}
+                              selected={Boolean(selectedEvidenceKeys[key])}
+                              copied={copiedId === key}
+                              onToggleSelect={() => toggleEvidenceKey(key)}
+                              onAdoptSingle={(text, wbKind, sources) =>
+                                onAdoptSnippet(text, wbKind, 'evidence', sources)
+                              }
+                              onCopy={(text) => copyText(key, text)}
+                            />
+                          );
+                        })}
                       </div>
                     )}
 
@@ -481,12 +618,13 @@ export function WorkbenchDrawer({
                     {p.candidateSnippet && (
                       <div className="space-y-2 rounded-lg border border-dashed border-[var(--border)] bg-[var(--muted)]/40 p-3">
                         <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
-                          {t('candidateSnippet')}
+                          {t('overallSummarySnippet')}
                         </div>
                         <p className="text-xs leading-relaxed">{p.candidateSnippet}</p>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Button
                             size="xs"
+                            variant="outline"
                             onClick={() =>
                               onAdoptSnippet(
                                 p.candidateSnippet,
@@ -505,7 +643,7 @@ export function WorkbenchDrawer({
                           </Button>
                           <Button
                             size="xs"
-                            variant="outline"
+                            variant="ghost"
                             onClick={() => copyText(entry.id, p.candidateSnippet)}
                           >
                             {copiedId === entry.id ? (
@@ -516,225 +654,6 @@ export function WorkbenchDrawer({
                             {copiedId === entry.id ? t('copied') : t('copySnippet')}
                           </Button>
                         </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </>
-        )}
-
-        {/* DEDUCTION TAB */}
-        {activeTab === 'deduction' && (
-          <>
-            <div className="space-y-2">
-              <Textarea
-                value={deducePrompt}
-                onChange={(e) => setDeducePrompt(e.target.value)}
-                placeholder={t('deducePromptPlaceholder')}
-                className="min-h-[64px] bg-[var(--background)] text-xs"
-              />
-              <Button
-                className="w-full"
-                size="sm"
-                disabled={!anchoredBlock?.text.trim() || busyKind !== null}
-                onClick={() => onRunDeduce(deducePrompt)}
-              >
-                {busyKind === 'deduction' ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    {t('runningDeduce')}
-                  </>
-                ) : (
-                  <>
-                    <GitBranch className="h-3.5 w-3.5" />
-                    {t('runDeduce')}
-                  </>
-                )}
-              </Button>
-            </div>
-
-            {deductionEntries.length === 0 ? (
-              <p className="rounded-lg border border-dashed border-[var(--border)] p-4 text-xs leading-relaxed text-[var(--muted-foreground)]">
-                {t('noWorkbenchHistory')}
-              </p>
-            ) : (
-              deductionEntries.map((entry) => {
-                const p = entry.payload as DeductionPayload;
-                return (
-                  <div key={entry.id} className="space-y-3">
-                    <div className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-1.5">
-                      <div className="flex items-center justify-between text-[10px] text-[var(--muted-foreground)]">
-                        <span className="font-semibold uppercase tracking-wider">
-                          {t('coreTension')}
-                        </span>
-                        <span className="font-mono">
-                          {entry.model} · {formatCostUsd(entry.costNanos)}
-                        </span>
-                      </div>
-                      <CollapsibleText
-                        text={p.coreTension}
-                        className="text-xs font-medium leading-relaxed whitespace-pre-wrap"
-                        expandLabel={t('expandText')}
-                        collapseLabel={t('collapseText')}
-                      />
-                      {p.framingNote && (
-                        <p className="text-xs leading-relaxed text-[var(--muted-foreground)]">
-                          {p.framingNote}
-                        </p>
-                      )}
-                    </div>
-
-                    {p.branches?.map((br, idx) => (
-                      <div
-                        key={br.id || idx}
-                        className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold">
-                            {idx + 1}. {br.title}
-                          </span>
-                          <Badge variant="outline">MECE #{idx + 1}</Badge>
-                        </div>
-                        <p className="leading-relaxed">{br.hypothesis}</p>
-
-                        {(br.reasoningChain?.length > 0 ||
-                          br.assumptions?.length > 0 ||
-                          br.blindSpot ||
-                          br.falsificationTest) && (() => {
-                          const key = `${entry.id}_${br.id || idx}`;
-                          const detailsOpen = Boolean(expandedBranches[key]);
-                          return (
-                            <div className="space-y-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedBranches((prev) => ({ ...prev, [key]: !prev[key] }))
-                                }
-                                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
-                              >
-                                {detailsOpen ? (
-                                  <ChevronUp className="h-3 w-3" />
-                                ) : (
-                                  <ChevronDown className="h-3 w-3" />
-                                )}
-                                {detailsOpen ? t('hideDetails') : t('showDetails')}
-                              </button>
-                              {detailsOpen && (
-                                <div className="space-y-2 pt-0.5">
-                                  {br.reasoningChain?.length > 0 && (
-                                    <div className="space-y-1">
-                                      <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
-                                        {t('reasoningChain')}
-                                      </div>
-                                      <ol className="list-decimal space-y-0.5 pl-4 text-[var(--muted-foreground)] leading-relaxed">
-                                        {br.reasoningChain.map((step, i) => (
-                                          <li key={i}>{step}</li>
-                                        ))}
-                                      </ol>
-                                    </div>
-                                  )}
-                                  {br.assumptions?.length > 0 && (
-                                    <div className="space-y-1">
-                                      <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
-                                        {t('assumptions')}
-                                      </div>
-                                      <ul className="list-disc space-y-0.5 pl-4 text-[var(--muted-foreground)]">
-                                        {br.assumptions.map((a, i) => (
-                                          <li key={i}>{a}</li>
-                                        ))}
-                                      </ul>
-                                    </div>
-                                  )}
-                                  {br.blindSpot && (
-                                    <div className="rounded bg-[var(--secondary)]/70 px-2.5 py-1.5 leading-relaxed">
-                                      <span className="font-medium">{t('blindSpot')}: </span>
-                                      <span className="text-[var(--muted-foreground)]">
-                                        {br.blindSpot}
-                                      </span>
-                                    </div>
-                                  )}
-                                  {br.falsificationTest && (
-                                    <div className="rounded border border-[var(--border)] px-2.5 py-1.5 leading-relaxed">
-                                      <span className="font-medium">
-                                        {t('falsificationTest')}:{' '}
-                                      </span>
-                                      <span className="text-[var(--muted-foreground)]">
-                                        {br.falsificationTest}
-                                      </span>
-                                    </div>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })()}
-
-                        {br.candidateSnippet && (
-                          <div className="space-y-2 border-t border-[var(--border)] pt-2.5">
-                            <p className="leading-relaxed text-[var(--foreground)]/90">
-                              {br.candidateSnippet}
-                            </p>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Button
-                                size="xs"
-                                onClick={() =>
-                                  onAdoptSnippet(br.candidateSnippet, 'deduction', 'hypothesis')
-                                }
-                              >
-                                <ArrowDownToLine className="h-3 w-3" />
-                                {t('adoptAsHypothesis')}
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant="secondary"
-                                onClick={() =>
-                                  onAdoptSnippet(br.candidateSnippet, 'deduction', 'breakdown')
-                                }
-                              >
-                                {t('adoptAsBreakdown')}
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                onClick={() =>
-                                  copyText(`${entry.id}_${br.id}`, br.candidateSnippet)
-                                }
-                              >
-                                {copiedId === `${entry.id}_${br.id}` ? (
-                                  <Check className="h-3 w-3" />
-                                ) : (
-                                  <Copy className="h-3 w-3" />
-                                )}
-                                {copiedId === `${entry.id}_${br.id}`
-                                  ? t('copied')
-                                  : t('copySnippet')}
-                              </Button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    ))}
-
-                    {p.missingVariables && p.missingVariables.length > 0 && (
-                      <div className="rounded-lg border border-dashed border-[var(--border)] p-3 text-xs space-y-1.5">
-                        <div className="font-medium text-[var(--muted-foreground)]">
-                          {t('missingVariables')}
-                        </div>
-                        {p.missingVariables.map((v, i) => (
-                          <div key={i} className="flex items-start justify-between gap-2">
-                            <span className="text-[var(--muted-foreground)] leading-relaxed">{v}</span>
-                            <button
-                              type="button"
-                              onClick={() => onSaveAsOpen(v)}
-                              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--accent)] cursor-pointer"
-                            >
-                              <CircleDashed className="h-3 w-3" />
-                              {t('saveAsOpen')}
-                            </button>
-                          </div>
-                        ))}
                       </div>
                     )}
                   </div>
@@ -846,7 +765,6 @@ export function WorkbenchDrawer({
         {/* AUDIT TAB */}
         {activeTab === 'audit' && (
           <>
-            {/* Proof Inventory Card */}
             <div className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5">
               <div className="text-xs font-medium">{t('proofInventory')}</div>
               <div className="grid grid-cols-3 gap-1.5 text-center">
@@ -876,7 +794,6 @@ export function WorkbenchDrawer({
               )}
             </div>
 
-            {/* Live Branch Weight Meter */}
             <div className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5">
               <div className="flex items-center justify-between text-xs font-medium">
                 <span>{t('sectionWeights')}</span>
@@ -971,6 +888,63 @@ export function WorkbenchDrawer({
           </>
         )}
       </div>
+
+      {/* Sticky Multi-Select Action Bar for Hypotheses */}
+      {activeTab === 'deduction' && selectedBranches.length > 0 && (
+        <div className="shrink-0 border-t border-[var(--border)] bg-[var(--background)] px-4 py-3 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              <span className="font-medium">
+                {t('selectedCountLabel')} <span className="font-mono">{selectedBranches.length}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedBranchKeys({})}
+                className="text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
+              >
+                {t('clearSelection')}
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => handleAdoptSelectedBranches('breakdown')}
+              >
+                {t('adoptSelectedBreakdowns')}
+              </Button>
+              <Button size="xs" onClick={() => handleAdoptSelectedBranches('hypothesis')}>
+                <ArrowDownToLine className="h-3 w-3" />
+                {t('adoptSelectedHypotheses')} ({selectedBranches.length})
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sticky Multi-Select Action Bar for Evidence */}
+      {activeTab === 'research' && selectedEvidence.length > 0 && (
+        <div className="shrink-0 border-t border-[var(--border)] bg-[var(--background)] px-4 py-3 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              <span className="font-medium">
+                {t('selectedCountLabel')} <span className="font-mono">{selectedEvidence.length}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedEvidenceKeys({})}
+                className="text-[11px] text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer"
+              >
+                {t('clearSelection')}
+              </button>
+            </div>
+            <Button size="xs" onClick={handleAdoptSelectedEvidence}>
+              <ArrowDownToLine className="h-3 w-3" />
+              {t('adoptSelectedEvidence')} ({selectedEvidence.length})
+            </Button>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }
