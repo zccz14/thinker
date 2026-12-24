@@ -5,7 +5,7 @@ import { fail, HttpError, readJsonBody } from '../http';
 import { computeDocumentStats, parseMarkup, type ThinkerBlock } from '../markup';
 import {
   listNormModels,
-  normChatComplete,
+  normRespond,
   normWebSearch,
   stripReasoningMarkup,
   type NormSearchSource,
@@ -82,7 +82,7 @@ async function parseStructuredOrRepair(options: {
   } catch {
     let extraCostNanos = 0;
     try {
-      const repairRes = await normChatComplete(
+      const repairRes = await normRespond(
         options.base,
         options.apiKey,
         {
@@ -172,7 +172,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     let queries: string[] = [];
     try {
       const planMessages = buildSearchPlanMessages(title, block, markup, userFocus, lang);
-      const planRes = await normChatComplete(
+      const planRes = await normRespond(
         base,
         apiKey,
         {
@@ -258,7 +258,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       styleSamples,
       lang,
     });
-    const synthRes = await normChatComplete(
+    const synthRes = await normRespond(
       base,
       apiKey,
       {
@@ -380,7 +380,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     });
 
     const base = normBase(c.env);
-    const res = await normChatComplete(
+    const res = await normRespond(
       base,
       apiKey,
       {
@@ -519,7 +519,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
     });
 
     const base = normBase(c.env);
-    const res = await normChatComplete(
+    const res = await normRespond(
       base,
       apiKey,
       {
@@ -612,7 +612,7 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
 
     const base = normBase(c.env);
     const messages = buildStructureAuditMessages({ title, markup, stats, lang });
-    const res = await normChatComplete(
+    const res = await normRespond(
       base,
       apiKey,
       {

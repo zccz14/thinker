@@ -1,12 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/index';
 import type { Env } from '../src/env';
+import { extractResponsesOutputText } from '../src/norm';
 
-/**
- * Minimal in-memory D1 simulator covering Thinker's parameterized queries
- * so integration tests validate tenant isolation, CAS revisions, style extraction,
- * and Soul anti-examples without external dependencies.
- */
 function createMockD1(): { db: D1Database; dumpAllText: () => string } {
   const docs = new Map<string, Record<string, unknown>>();
   const workbench = new Map<string, Record<string, unknown>>();
@@ -186,10 +182,86 @@ function createMockD1(): { db: D1Database; dumpAllText: () => string } {
   };
 }
 
-describe('Thinker Worker API & Soul Invariants', () => {
+/** Build a native OpenAI Responses API SSE stream (including a reasoning item to test strict isolation). */
+function makeResponsesSse(options: {
+  model: string;
+  text: string;
+  reasoning?: string;
+  feeNanos: number;
+}): Response {
+  const frames: string[] = [];
+  if (options.reasoning) {
+    frames.push(
+      `event: response.reasoning_text.delta\ndata: ${JSON.stringify({
+        type: 'response.reasoning_text.delta',
+        delta: options.reasoning,
+      })}\n\n`,
+    );
+  }
+  frames.push(
+    `event: response.output_text.delta\ndata: ${JSON.stringify({
+      type: 'response.output_text.delta',
+      delta: options.text,
+    })}\n\n`,
+  );
+  const output: unknown[] = [];
+  if (options.reasoning) {
+    output.push({
+      id: 'rs_1',
+      type: 'reasoning',
+      status: 'completed',
+      content: [{ type: 'reasoning_text', text: options.reasoning }],
+    });
+  }
+  output.push({
+    id: 'msg_1',
+    type: 'message',
+    status: 'completed',
+    role: 'assistant',
+    content: [{ type: 'output_text', text: options.text }],
+  });
+  frames.push(
+    `event: response.completed\ndata: ${JSON.stringify({
+      type: 'response.completed',
+      cost_usd_nanos: options.feeNanos,
+      norm: { fee_nanos: options.feeNanos },
+      response: {
+        id: 'resp_1',
+        object: 'response',
+        status: 'completed',
+        model: options.model,
+        output,
+        usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
+      },
+    })}\n\n`,
+  );
+  return new Response(frames.join(''), {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+  });
+}
+
+describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () => {
   const tokenA = 'tk_workspace_alpha_1234567890abcdef';
   const tokenB = 'tk_workspace_beta__0987654321fedcba';
   const normKey = 'sk-norm-test-secret-key-never-store-in-db';
+
+  it('strictly excludes Responses reasoning items when extracting output message text', () => {
+    const res = extractResponsesOutputText([
+      {
+        type: 'reasoning',
+        content: [{ type: 'reasoning_text', text: 'We need to verify the claim... Source 1: ...' }],
+      },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: '{"verdictSummary":"简洁结论。"}' }],
+      },
+    ]);
+    expect(res.hasReasoning).toBe(true);
+    expect(res.text).toBe('{"verdictSummary":"简洁结论。"}');
+    expect(res.text).not.toContain('We need to verify');
+  });
 
   it('enforces tenant isolation (404 cross-tenant) and CAS revision protection', async () => {
     const mock = createMockD1();
@@ -217,7 +289,6 @@ describe('Thinker Worker API & Soul Invariants', () => {
     expect(createRes.status).toBe(201);
     const created = (await createRes.json()) as { document: { id: string; revision: number } };
 
-    // Cross-tenant read returns 404
     const crossRead = await app.request(
       `/api/documents/${created.document.id}`,
       { headers: { Authorization: `Bearer ${tokenB}` } },
@@ -225,7 +296,6 @@ describe('Thinker Worker API & Soul Invariants', () => {
     );
     expect(crossRead.status).toBe(404);
 
-    // Stale CAS revision returns 409
     const staleUpdate = await app.request(
       `/api/documents/${created.document.id}`,
       {
@@ -248,17 +318,20 @@ describe('Thinker Worker API & Soul Invariants', () => {
     expect(staleUpdate.status).toBe(409);
   });
 
-  it('keeps prose strictly untouched during AI research & deduction, injects style edits, and never persists sk-norm key', async () => {
+  it('calls Norm via POST /v1/responses (stream+store:false+text.format), keeps prose untouched, and never persists sk-norm key', async () => {
     const mock = createMockD1();
-    const seenChatBodies: string[] = [];
+    const seenResponseBodies: Array<Record<string, unknown>> = [];
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/chat/completions')) {
+        throw new Error('Must use /v1/responses instead of /v1/chat/completions');
+      }
       if (url.endsWith('/v1/models')) {
         return new Response(
           JSON.stringify({
             object: 'list',
-            data: [{ id: 'gpt-4o' }, { id: 'deepseek-search' }],
+            data: [{ id: 'gpt-5.2' }, { id: 'deepseek-search' }],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -279,89 +352,76 @@ describe('Thinker Worker API & Soul Invariants', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (url.endsWith('/v1/chat/completions')) {
-        const rawBody = String(init?.body ?? '');
-        seenChatBodies.push(rawBody);
-        if (rawBody.includes('empirical verification planner')) {
-          return new Response(
-            JSON.stringify({
-              model: 'gpt-4o',
-              choices: [{ message: { content: JSON.stringify({ queries: ['ai autocomplete writing rigor study'] }) } }],
-              norm: { fee_nanos: 500_000 },
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
+      if (url.endsWith('/v1/responses')) {
+        const parsedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        seenResponseBodies.push(parsedBody);
+        const instructions = String(parsedBody.instructions ?? '');
+        expect(parsedBody.stream).toBe(true);
+        expect(parsedBody.store).toBe(false);
+        expect(parsedBody.text).toEqual({ format: { type: 'json_object' } });
+
+        if (instructions.includes('empirical verification planner')) {
+          return makeResponsesSse({
+            model: 'gpt-5.2',
+            reasoning: 'Let me plan two concise queries...',
+            text: JSON.stringify({ queries: ['ai autocomplete writing rigor study'] }),
+            feeNanos: 500_000,
+          });
         }
-        if (rawBody.includes('empirical proof verifier')) {
-          return new Response(
-            JSON.stringify({
-              model: 'gpt-4o',
-              choices: [
+        if (instructions.includes('empirical proof verifier')) {
+          return makeResponsesSse({
+            model: 'gpt-5.2',
+            reasoning: 'We need to verify the claim across Source 1...',
+            text: JSON.stringify({
+              verdictSummary: 'Supported by primary data.',
+              confidence: 'high',
+              evidenceCards: [
                 {
-                  message: {
-                    content: JSON.stringify({
-                      verdictSummary: 'Supported by primary data.',
-                      confidence: 'high',
-                      evidenceCards: [
-                        {
-                          verdict: 'supports',
-                          headline: 'Structural rigor drops under inline autocomplete',
-                          dataPoint: '68%',
-                          analysis: 'Matches the author hypothesis.',
-                          sourceTitle: 'Primary Report 2026',
-                          sourceUrl: 'https://primary-data.example.org/report',
-                        },
-                        {
-                          verdict: 'challenges',
-                          headline: 'Hallucinated link should be dropped',
-                          dataPoint: '0%',
-                          analysis: 'Fake',
-                          sourceTitle: 'Fake',
-                          sourceUrl: 'https://fake.example.invalid/404',
-                        },
-                      ],
-                      blindSpots: ['Sample size details'],
-                      followUpQuestions: ['Does domain expertise change the effect?'],
-                      candidateSnippet: 'A 2026 empirical report found 68% of inline-assisted drafts suffered structural drift.',
-                    }),
-                  },
+                  verdict: 'supports',
+                  headline: 'Structural rigor drops under inline autocomplete',
+                  dataPoint: '68%',
+                  analysis: 'Matches the author hypothesis.',
+                  sourceTitle: 'Primary Report 2026',
+                  sourceUrl: 'https://primary-data.example.org/report',
+                },
+                {
+                  verdict: 'challenges',
+                  headline: 'Hallucinated link should be dropped',
+                  dataPoint: '0%',
+                  analysis: 'Fake',
+                  sourceTitle: 'Fake',
+                  sourceUrl: 'https://fake.example.invalid/404',
                 },
               ],
-              norm: { fee_nanos: 1_200_000 },
+              blindSpots: ['Sample size details'],
+              followUpQuestions: ['Does domain expertise change the effect?'],
+              candidateSnippet: 'A 2026 empirical report found 68% of inline-assisted drafts suffered structural drift.',
             }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
+            feeNanos: 1_200_000,
+          });
         }
-        return new Response(
-          JSON.stringify({
-            model: 'gpt-4o',
-            choices: [
+        return makeResponsesSse({
+          model: 'gpt-5.2',
+          reasoning: 'Deriving MECE branches...',
+          text: JSON.stringify({
+            coreTension: 'Speed vs Authorship',
+            framingNote: 'Three orthogonal axes',
+            branches: [
               {
-                message: {
-                  content: JSON.stringify({
-                    coreTension: 'Speed vs Authorship',
-                    framingNote: 'Three orthogonal axes',
-                    branches: [
-                      {
-                        id: 'br_1',
-                        title: 'Isolation Path',
-                        hypothesis: 'Keep AI outside the canvas',
-                        reasoningChain: ['Step 1', 'Step 2'],
-                        assumptions: ['Author wants depth'],
-                        blindSpot: 'Slower first draft',
-                        falsificationTest: 'Compare essay retention after 30 days',
-                        candidateSnippet: 'Isolating AI in a side workbench preserves authorship.',
-                      },
-                    ],
-                    missingVariables: ['Editing latency'],
-                  }),
-                },
+                id: 'br_1',
+                title: 'Isolation Path',
+                hypothesis: 'Keep AI outside the canvas',
+                reasoningChain: ['Step 1', 'Step 2'],
+                assumptions: ['Author wants depth'],
+                blindSpot: 'Slower first draft',
+                falsificationTest: 'Compare essay retention after 30 days',
+                candidateSnippet: 'Isolating AI in a side workbench preserves authorship.',
               },
             ],
-            norm: { fee_nanos: 900_000 },
+            missingVariables: ['Editing latency'],
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+          feeNanos: 900_000,
+        });
       }
       throw new Error(`Unexpected fetch URL: ${url}`);
     };
@@ -369,20 +429,21 @@ describe('Thinker Worker API & Soul Invariants', () => {
     const app = createApp({ fetcher: mockFetch });
     const env: Env = { DB: mock.db };
 
-    // 1. Create document with one human block + one human-edited AI block (creates style sample)
     const initialMarkup = {
       schema: 'thinker-markup/v2',
       blocks: [
         {
           id: 'b_claim',
-          kind: 'hypothesis', depth: 0,
+          kind: 'hypothesis',
+          depth: 0,
           text: 'Inline autocomplete degrades structural rigor in essays.',
           origin: 'human',
           updatedAt: '2026-12-24T00:00:00Z',
         },
         {
           id: 'b_edited',
-          kind: 'explanation', depth: 1,
+          kind: 'explanation',
+          depth: 1,
           text: 'Keep AI strictly outside the prose canvas.',
           origin: 'human_edited_ai',
           aiSource: {
@@ -407,7 +468,6 @@ describe('Thinker Worker API & Soul Invariants', () => {
       )
     ).json()) as { document: { id: string } };
 
-    // 2. Run live web research on b_claim
     const researchRes = await app.request(
       '/api/ai/research',
       {
@@ -420,7 +480,7 @@ describe('Thinker Worker API & Soul Invariants', () => {
         body: JSON.stringify({
           documentId: created.document.id,
           blockId: 'b_claim',
-          model: 'gpt-4o',
+          model: 'gpt-5.2',
           lang: 'en',
         }),
       },
@@ -428,16 +488,15 @@ describe('Thinker Worker API & Soul Invariants', () => {
     );
     expect(researchRes.status).toBe(200);
     const researchJson = (await researchRes.json()) as {
-      entry: { costNanos: number; payload: { evidenceCards: Array<{ sourceUrl: string }> } };
+      entry: { costNanos: number; payload: { verdictSummary: string; evidenceCards: Array<{ sourceUrl: string }> } };
     };
-    // Grounding verified: only real Norm search URL survived, hallucinated URL stripped
     expect(researchJson.entry.payload.evidenceCards).toHaveLength(1);
     expect(researchJson.entry.payload.evidenceCards[0].sourceUrl).toBe(
       'https://primary-data.example.org/report',
     );
+    expect(researchJson.entry.payload.verdictSummary).toBe('Supported by primary data.');
     expect(researchJson.entry.costNanos).toBe(2_450_000);
 
-    // 3. Run deduction and verify style calibration sample was injected into prompt
     const deduceRes = await app.request(
       '/api/ai/deduce',
       {
@@ -450,33 +509,38 @@ describe('Thinker Worker API & Soul Invariants', () => {
         body: JSON.stringify({
           documentId: created.document.id,
           blockId: 'b_claim',
-          model: 'gpt-4o',
+          model: 'gpt-5.2',
           lang: 'en',
         }),
       },
       env,
     );
     expect(deduceRes.status).toBe(200);
-    expect(seenChatBodies.some((b) => b.includes('Keep AI strictly outside the prose canvas.'))).toBe(true);
+    expect(
+      seenResponseBodies.some((b) =>
+        String(b.instructions ?? '').includes('Keep AI strictly outside the prose canvas.'),
+      ),
+    ).toBe(true);
 
-    // 4. Verify Soul #1: Prose in D1 was NEVER altered by AI calls
     const afterDoc = (await (
-      await app.request(`/api/documents/${created.document.id}`, {
-        headers: { Authorization: `Bearer ${tokenA}` },
-      }, env)
+      await app.request(
+        `/api/documents/${created.document.id}`,
+        { headers: { Authorization: `Bearer ${tokenA}` } },
+        env,
+      )
     ).json()) as { document: { markup: { blocks: Array<{ text: string }> } } };
     expect(afterDoc.document.markup.blocks).toHaveLength(2);
     expect(afterDoc.document.markup.blocks[0].text).toBe(
       'Inline autocomplete degrades structural rigor in essays.',
     );
 
-    // 5. Verify Soul #7 Anti-Example: sk-norm API key NEVER appears anywhere in D1
     expect(mock.dumpAllText()).not.toContain(normKey);
     expect(mock.dumpAllText()).not.toContain('sk-norm-');
   });
-  it('auto-detects Chinese article language even under English UI and repairs raw deepseek-flash CoT output', async () => {
+
+  it('auto-detects Chinese article language under English UI and isolates deepseek-flash reasoning items natively', async () => {
     const mock = createMockD1();
-    const seenChatBodies: string[] = [];
+    const seenInstructions: string[] = [];
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -502,71 +566,70 @@ describe('Thinker Worker API & Soul Invariants', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (url.endsWith('/v1/chat/completions')) {
-        const rawBody = String(init?.body ?? '');
-        seenChatBodies.push(rawBody);
-        if (rawBody.includes('联网检索词规划器')) {
-          return new Response(
-            JSON.stringify({
-              model: 'deepseek-flash',
-              choices: [
-                {
-                  message: {
-                    content: '<think>先想两个中文检索词</think>{"queries":["飞书云文档 定位 协作","Notion 托管 协作"]}',
-                  },
-                },
-              ],
-              norm: { fee_nanos: 200_000 },
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
+      if (url.endsWith('/v1/responses')) {
+        const parsedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const instructions = String(parsedBody.instructions ?? '');
+        seenInstructions.push(instructions);
+
+        if (instructions.includes('联网检索词规划器')) {
+          return makeResponsesSse({
+            model: 'deepseek-flash',
+            reasoning: 'We need Chinese queries for Feishu and Notion...',
+            text: JSON.stringify({ queries: ['飞书云文档 定位 协作', 'Notion 托管 协作'] }),
+            feeNanos: 200_000,
+          });
         }
-        if (rawBody.includes('联网求证核验器')) {
-          // Simulate deepseek-flash leaking raw English CoT instead of JSON
+        if (instructions.includes('联网求证核验器')) {
+          // Return native non-streaming JSON Responses payload with a giant reasoning item + concise Chinese message item
           return new Response(
             JSON.stringify({
+              id: 'resp_ds_1',
+              object: 'response',
+              status: 'completed',
               model: 'deepseek-flash',
-              choices: [
+              output: [
                 {
-                  message: {
-                    content:
-                      'We need to verify the claim: Notion/Feishu docs mainly solve cloud collaboration and hosting. Source 1: Feishu and Notion focus on collaboration...',
-                  },
+                  id: 'rs_ds_1',
+                  type: 'reasoning',
+                  status: 'completed',
+                  content: [
+                    {
+                      type: 'reasoning_text',
+                      text: 'We need to verify the claim: Notion/Feishu docs mainly solve cloud collaboration. Source 1: ...',
+                    },
+                  ],
+                },
+                {
+                  id: 'msg_ds_1',
+                  type: 'message',
+                  status: 'completed',
+                  role: 'assistant',
+                  content: [
+                    {
+                      type: 'output_text',
+                      text: JSON.stringify({
+                        verdictSummary: '证据支持该判断：两者核心面向云端多人协作与文档托管，而非深度论证。',
+                        confidence: 'high',
+                        evidenceCards: [
+                          {
+                            verdict: 'supports',
+                            headline: '核心能力聚焦多人协作与权限托管',
+                            dataPoint: '支持实时协同、权限与知识库托管',
+                            analysis: '与节点论断一致。',
+                            sourceTitle: '飞书云文档与 Notion 定位分析',
+                            sourceUrl: 'https://docs.example.cn/feishu-notion',
+                          },
+                        ],
+                        blindSpots: ['缺少个人长文论证场景的对比数据'],
+                        followUpQuestions: ['协作文档的哪些设计会干扰深度思考？'],
+                        candidateSnippet: '飞书云文档与 Notion 的主战场是多人协作与云端托管。',
+                      }),
+                    },
+                  ],
                 },
               ],
+              usage: { input_tokens: 200, output_tokens: 120, total_tokens: 320 },
               norm: { fee_nanos: 500_000 },
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
-        }
-        if (rawBody.includes('JSON 压缩提取器')) {
-          return new Response(
-            JSON.stringify({
-              model: 'deepseek-flash',
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({
-                      verdictSummary: '证据支持该判断：两者核心面向云端多人协作与文档托管，而非深度论证。',
-                      confidence: 'high',
-                      evidenceCards: [
-                        {
-                          verdict: 'supports',
-                          headline: '核心能力聚焦多人协作与权限托管',
-                          dataPoint: '支持实时协同、权限与知识库托管',
-                          analysis: '与节点论断一致。',
-                          sourceTitle: '飞书云文档与 Notion 定位分析',
-                          sourceUrl: 'https://docs.example.cn/feishu-notion',
-                        },
-                      ],
-                      blindSpots: ['缺少个人长文论证场景的对比数据'],
-                      followUpQuestions: ['协作文档的哪些设计会干扰深度思考？'],
-                      candidateSnippet: '飞书云文档与 Notion 的主战场是多人协作与云端托管。',
-                    }),
-                  },
-                },
-              ],
-              norm: { fee_nanos: 300_000 },
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
@@ -605,7 +668,6 @@ describe('Thinker Worker API & Soul Invariants', () => {
       )
     ).json()) as { document: { id: string } };
 
-    // Send lang: 'en' (UI in English) — backend MUST detect Chinese from the article!
     const res = await app.request(
       '/api/ai/research',
       {
@@ -629,9 +691,7 @@ describe('Thinker Worker API & Soul Invariants', () => {
     const json = (await res.json()) as {
       entry: { payload: { verdictSummary: string; evidenceCards: Array<{ sourceUrl: string }> } };
     };
-    // Native Chinese prompts were used despite UI lang='en'
-    expect(seenChatBodies.some((b) => b.includes('联网求证核验器'))).toBe(true);
-    // Raw English CoT never leaked into verdictSummary or D1
+    expect(seenInstructions.some((s) => s.includes('联网求证核验器'))).toBe(true);
     expect(json.entry.payload.verdictSummary).toContain('证据支持该判断');
     expect(json.entry.payload.verdictSummary).not.toContain('We need to verify');
     expect(mock.dumpAllText()).not.toContain('We need to verify');
@@ -648,21 +708,12 @@ describe('Thinker Worker API & Soul Invariants', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      if (url.endsWith('/v1/chat/completions')) {
-        return new Response(
-          JSON.stringify({
-            model: 'deepseek-flash',
-            choices: [
-              {
-                message: {
-                  content: 'We need to verify the claim: Source 1: ... Source 2: ... (truncated)',
-                },
-              },
-            ],
-            norm: { fee_nanos: 100_000 },
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+      if (url.endsWith('/v1/responses')) {
+        return makeResponsesSse({
+          model: 'deepseek-flash',
+          text: 'We need to verify the claim: Source 1: ... Source 2: ... (truncated)',
+          feeNanos: 100_000,
+        });
       }
       throw new Error(`Unexpected URL: ${url}`);
     };
@@ -719,5 +770,4 @@ describe('Thinker Worker API & Soul Invariants', () => {
     expect(res.status).toBe(502);
     expect(mock.dumpAllText()).not.toContain('We need to verify');
   });
-
 });
