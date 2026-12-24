@@ -17,6 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Verify Sutra contracts (100% full-stack coverage)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/zccz14/sutra/main/scripts/install.sh | SUTRA_INSTALL_DIR="$HOME/.local/bin" sh
+          "$HOME/.local/bin/sutra" check
       - uses: pnpm/action-setup@v4
         with:
           version: 10.15.0
