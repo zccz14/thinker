@@ -1,5 +1,5 @@
 import { fail, randomId } from './http';
-import { extractStyleEdits, parseMarkup, type ThinkerMarkupV1 } from './markup';
+import { extractStyleEdits, upgradeStoredMarkup, type ThinkerMarkupV2 } from './markup';
 
 export interface DocumentSummary {
   id: string;
@@ -16,7 +16,7 @@ export interface DocumentRecord {
   id: string;
   title: string;
   subtitle: string;
-  markup: ThinkerMarkupV1;
+  markup: ThinkerMarkupV2;
   revision: number;
   createdAt: number;
   updatedAt: number;
@@ -69,7 +69,7 @@ export async function listDocuments(db: D1Database, workspaceHash: string): Prom
     let blockCount = 0;
     let charCount = 0;
     try {
-      const parsed = JSON.parse(row.markup_json) as ThinkerMarkupV1;
+      const parsed = JSON.parse(row.markup_json) as ThinkerMarkupV2;
       if (Array.isArray(parsed.blocks)) {
         blockCount = parsed.blocks.length;
         for (const b of parsed.blocks) charCount += (b.text ?? '').trim().length;
@@ -113,7 +113,7 @@ export async function getDocument(
     }>();
 
   if (!row) return null;
-  const markup = parseMarkup(JSON.parse(row.markup_json));
+  const markup = upgradeStoredMarkup(JSON.parse(row.markup_json));
   return {
     id: row.id,
     title: row.title,
@@ -128,7 +128,7 @@ export async function getDocument(
 export async function createDocument(
   db: D1Database,
   workspaceHash: string,
-  input: { title: string; subtitle?: string; markup: ThinkerMarkupV1 },
+  input: { title: string; subtitle?: string; markup: ThinkerMarkupV2 },
 ): Promise<DocumentRecord> {
   const id = randomId('doc');
   const now = Date.now();
@@ -153,7 +153,7 @@ export async function updateDocument(
   db: D1Database,
   workspaceHash: string,
   documentId: string,
-  input: { title: string; subtitle?: string; markup: ThinkerMarkupV1; expectedRevision?: number },
+  input: { title: string; subtitle?: string; markup: ThinkerMarkupV2; expectedRevision?: number },
 ): Promise<DocumentRecord> {
   const existing = await getDocument(db, workspaceHash, documentId);
   if (!existing) fail(404, 'document_not_found', 'Document not found');
@@ -219,7 +219,7 @@ export async function syncStyleSamplesFromMarkup(
   db: D1Database,
   workspaceHash: string,
   documentId: string,
-  markup: ThinkerMarkupV1,
+  markup: ThinkerMarkupV2,
   now: number,
 ): Promise<void> {
   const edits = extractStyleEdits(markup);

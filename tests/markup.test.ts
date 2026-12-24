@@ -5,139 +5,109 @@ import {
   extractStyleEdits,
   isMeaningfulStyleEdit,
   parseMarkup,
-  type ThinkerMarkupV1,
+  upgradeStoredMarkup,
+  type ThinkerMarkupV2,
 } from '../src/markup';
 
-describe('Thinker Markup v1', () => {
-  it('enforces provenance transitions when human edits AI-adopted blocks', () => {
-    const raw = {
-      schema: 'thinker-markup/v1',
-      blocks: [
-        {
-          id: 'b1',
-          kind: 'hypothesis',
-          text: 'Human original claim',
-          origin: 'human',
-          updatedAt: '2026-12-24T00:00:00Z',
-        },
-        {
-          id: 'b2',
-          kind: 'paragraph',
-          text: 'My crisp rewritten thesis after digesting AI output.',
-          origin: 'ai_adopted', // client forgot to flip origin; server enforces invariant
-          aiSource: {
-            originalText: 'AI generated verbose boilerplate sentence about the thesis.',
-            workbenchKind: 'deduction',
-            adoptedAt: '2026-12-24T00:00:00Z',
-          },
-          updatedAt: '2026-12-24T00:01:00Z',
-        },
-      ],
-    };
-
-    const parsed = parseMarkup(raw);
-    expect(parsed.blocks[0].origin).toBe('human');
-    expect(parsed.blocks[1].origin).toBe('human_edited_ai');
-
-    const edits = extractStyleEdits(parsed);
-    expect(edits).toHaveLength(1);
-    expect(edits[0].blockId).toBe('b2');
-    expect(edits[0].aiText).toContain('verbose boilerplate');
-    expect(edits[0].humanText).toContain('crisp rewritten thesis');
-  });
-
-  it('rejects duplicate block ids and invalid schemas', () => {
+describe('Thinker Markup v2 (Proof Primitives)', () => {
+  it('enforces 6 logical primitives and rejects legacy structuralist kinds on write', () => {
     expect(() =>
       parseMarkup({
-        schema: 'wrong/v1',
-        blocks: [],
+        schema: 'thinker-markup/v2',
+        blocks: [{ id: 'b1', kind: 'h2', depth: 0, text: 'Heading', origin: 'human', updatedAt: '' }],
       }),
-    ).toThrow(/schema/i);
+    ).toThrow(/Unsupported logical component kind/i);
 
     expect(() =>
       parseMarkup({
         schema: 'thinker-markup/v1',
-        blocks: [
-          { id: 'dup', kind: 'paragraph', text: 'a', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' },
-          { id: 'dup', kind: 'paragraph', text: 'b', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' },
-        ],
+        blocks: [],
       }),
-    ).toThrow(/unique/i);
+    ).toThrow(/thinker-markup\/v2/i);
   });
 
-  it('exports clean Markdown without leaking provenance tags', () => {
-    const markup: ThinkerMarkupV1 = {
+  it('smoothly upgrades stored legacy v1 rows on read without losing provenance', () => {
+    const upgraded = upgradeStoredMarkup({
       schema: 'thinker-markup/v1',
       blocks: [
+        { id: 'b1', kind: 'h2', text: 'Section split', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' },
+        { id: 'b2', kind: 'paragraph', text: 'Mechanism step', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' },
+      ],
+    });
+    expect(upgraded.schema).toBe('thinker-markup/v2');
+    expect(upgraded.blocks[0].kind).toBe('breakdown');
+    expect(upgraded.blocks[1].kind).toBe('explanation');
+  });
+
+  it('enforces provenance transitions & detects hypotheses missing evidence', () => {
+    const parsed = parseMarkup({
+      schema: 'thinker-markup/v2',
+      blocks: [
+        { id: 'q1', kind: 'question', depth: 0, text: 'Does X hold?', origin: 'human', updatedAt: '' },
+        { id: 'h1', kind: 'hypothesis', depth: 0, text: 'X holds under Y.', origin: 'human', updatedAt: '' },
         {
-          id: 'b1',
-          kind: 'hypothesis',
-          text: 'Core hypothesis',
-          origin: 'human',
-          updatedAt: '2026-12-24T00:00:00Z',
-        },
-        {
-          id: 'b2',
-          kind: 'h2',
-          text: 'Evidence',
-          origin: 'human',
-          updatedAt: '2026-12-24T00:00:00Z',
-        },
-        {
-          id: 'b3',
-          kind: 'paragraph',
-          text: 'Clean paragraph adopted and rewritten.',
-          origin: 'human_edited_ai',
+          id: 'e1',
+          kind: 'explanation',
+          depth: 1,
+          text: 'Plain mechanism rewrite.',
+          origin: 'ai_adopted',
           aiSource: {
-            originalText: 'Original AI text',
-            workbenchKind: 'research',
+            originalText: 'Verbose AI prose explaining the mechanism in overly ornate terms.',
+            workbenchKind: 'deduction',
             adoptedAt: '2026-12-24T00:00:00Z',
           },
-          updatedAt: '2026-12-24T00:00:00Z',
+          updatedAt: '',
         },
-        {
-          id: 'b4',
-          kind: 'list_item',
-          text: 'First point',
-          origin: 'human',
-          updatedAt: '2026-12-24T00:00:00Z',
-        },
-        {
-          id: 'b5',
-          kind: 'list_item',
-          text: 'Second point',
-          origin: 'human',
-          updatedAt: '2026-12-24T00:00:00Z',
-        },
+        { id: 'o1', kind: 'open', depth: 0, text: 'What happens if Y fails?', origin: 'human', updatedAt: '' },
       ],
-    };
+    });
 
-    const md = exportCleanMarkdown('My Essay', 'Short subtitle', markup);
-    expect(md).toContain('# My Essay');
-    expect(md).toContain('> Short subtitle');
-    expect(md).toContain('**Core hypothesis**');
-    expect(md).toContain('## Evidence');
-    expect(md).toContain('- First point\n- Second point');
-    expect(md).not.toContain('ai_adopted');
-    expect(md).not.toContain('human_edited_ai');
-    expect(md).not.toContain('thinker-markup');
+    expect(parsed.blocks[2].origin).toBe('human_edited_ai');
+    const edits = extractStyleEdits(parsed);
+    expect(edits).toHaveLength(1);
+
+    const stats = computeDocumentStats(parsed);
+    expect(stats.countsByKind.question).toBe(1);
+    expect(stats.countsByKind.hypothesis).toBe(1);
+    expect(stats.countsByKind.open).toBe(1);
+    expect(stats.countsByKind.evidence).toBe(0);
+    expect(stats.unsupportedHypothesisIds).toEqual(['h1']);
+    expect(isMeaningfulStyleEdit('Same plain text', '  Same   plain   text  ')).toBe(false);
   });
 
-  it('computes provenance percentages and section weights accurately', () => {
-    const markup: ThinkerMarkupV1 = {
-      schema: 'thinker-markup/v1',
+  it('exports clean plain Markdown with references and explicit Open problems, zero provenance leakage', () => {
+    const markup: ThinkerMarkupV2 = {
+      schema: 'thinker-markup/v2',
       blocks: [
-        { id: 'b1', kind: 'h2', text: 'Part A', origin: 'human', updatedAt: '' },
-        { id: 'b2', kind: 'paragraph', text: 'a'.repeat(50), origin: 'human', updatedAt: '' },
-        { id: 'b3', kind: 'h2', text: 'Part B', origin: 'human', updatedAt: '' },
-        { id: 'b4', kind: 'paragraph', text: 'b'.repeat(50), origin: 'ai_adopted', updatedAt: '' },
+        { id: 'q1', kind: 'question', depth: 0, text: 'Why do proofs beat prose?', origin: 'human', updatedAt: '' },
+        { id: 'h1', kind: 'hypothesis', depth: 0, text: 'Explicit nodes expose missing evidence.', origin: 'human', updatedAt: '' },
+        { id: 'd1', kind: 'breakdown', depth: 1, text: 'Case 1: empirical claims.', origin: 'human', updatedAt: '' },
+        {
+          id: 'ev1',
+          kind: 'evidence',
+          depth: 1,
+          text: 'Study A measured 68% fewer unsupported leaps.',
+          origin: 'human_edited_ai',
+          aiSource: {
+            originalText: 'AI raw draft',
+            workbenchKind: 'research',
+            adoptedAt: '',
+            sources: [{ title: 'Study A', url: 'https://example.org/study-a' }],
+          },
+          updatedAt: '',
+        },
+        { id: 'o1', kind: 'open', depth: 0, text: 'How does this scale past 50 steps?', origin: 'human', updatedAt: '' },
       ],
     };
-    const stats = computeDocumentStats(markup);
-    expect(stats.sections).toHaveLength(2);
-    expect(stats.sections[0].heading).toBe('Part A');
-    expect(stats.sections[1].heading).toBe('Part B');
-    expect(stats.humanPct + stats.aiPct + stats.editedAiPct).toBeGreaterThanOrEqual(99);
-    expect(isMeaningfulStyleEdit('Same text here', '  Same   text   here  ')).toBe(false);
+
+    const md = exportCleanMarkdown('Proofs vs Prose', 'Scope: analytical essays.', markup);
+    expect(md).toContain('# Proofs vs Prose');
+    expect(md).toContain('## Why do proofs beat prose?');
+    expect(md).toContain('**Explicit nodes expose missing evidence.**');
+    expect(md).toContain('Study A measured 68% fewer unsupported leaps. [1]');
+    expect(md).toContain('> [Open] How does this scale past 50 steps?');
+    expect(md).toContain('[1]: https://example.org/study-a "Study A"');
+    expect(md).not.toContain('human_edited_ai');
+    expect(md).not.toContain('thinker-markup');
   });
 });

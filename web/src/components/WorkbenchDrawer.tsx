@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   Check,
+  CircleDashed,
   Copy,
   ExternalLink,
   GitBranch,
@@ -16,7 +17,14 @@ import {
 import type { WorkbenchEntryRecord } from '../lib/api';
 import { formatCostUsd, formatShortTime } from '../lib/format';
 import { useI18n, type DictKey } from '../lib/i18n';
-import type { Citation, DocumentStats, ThinkerBlock, WorkbenchKind } from '../lib/markup';
+import {
+  BLOCK_KINDS,
+  type BlockKind,
+  type Citation,
+  type DocumentStats,
+  type ThinkerBlock,
+  type WorkbenchKind,
+} from '../lib/markup';
 import { Badge, Button, Textarea, cn } from './ui/primitives';
 
 export type WorkbenchTab = 'research' | 'deduction' | 'dialogue' | 'audit';
@@ -100,6 +108,7 @@ export function WorkbenchDrawer({
   onRunDialogue,
   onRunAudit,
   onAdoptSnippet,
+  onSaveAsOpen,
   onJumpToBlock,
 }: {
   open: boolean;
@@ -113,9 +122,18 @@ export function WorkbenchDrawer({
   activeModel: string;
   onRunResearch: (userFocus: string) => void;
   onRunDeduce: (userPrompt: string) => void;
-  onRunDialogue: (message: string, history: Array<{ role: 'user' | 'assistant'; content: string }>) => void;
+  onRunDialogue: (
+    message: string,
+    history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  ) => void;
   onRunAudit: () => void;
-  onAdoptSnippet: (text: string, kind: WorkbenchKind, sources?: Citation[]) => void;
+  onAdoptSnippet: (
+    text: string,
+    workbenchKind: WorkbenchKind,
+    targetKind: BlockKind,
+    sources?: Citation[],
+  ) => void;
+  onSaveAsOpen: (text: string) => void;
   onJumpToBlock: (blockId: string) => void;
 }) {
   const { lang, t } = useI18n();
@@ -154,7 +172,7 @@ export function WorkbenchDrawer({
       setCopiedId(id);
       setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1600);
     } catch {
-      // ignore clipboard errors
+      // ignore
     }
   };
 
@@ -247,11 +265,14 @@ export function WorkbenchDrawer({
         </Button>
       </div>
 
-      {/* Anchored Block Strip (hidden for full-essay audit) */}
+      {/* Anchored Node Strip */}
       {activeTab !== 'audit' && (
         <div className="border-b border-[var(--border)] bg-[var(--background)]/70 px-4 py-2.5">
           <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-[var(--muted-foreground)]">
-            <span>{t('anchoredBlock')}</span>
+            <span>
+              {t('anchoredBlock')}
+              {anchoredBlock ? ` · ${t(`kind_${anchoredBlock.kind}` as DictKey)}` : ''}
+            </span>
             {activeModel && <span className="font-mono lowercase">{activeModel}</span>}
           </div>
           {anchoredBlock && anchoredBlock.text.trim() ? (
@@ -387,16 +408,30 @@ export function WorkbenchDrawer({
                       </div>
                     )}
 
-                    {p.blindSpots && p.blindSpots.length > 0 && (
-                      <div className="space-y-1">
+                    {(p.blindSpots?.length > 0 || p.followUpQuestions?.length > 0) && (
+                      <div className="space-y-1.5 border-t border-[var(--border)] pt-2.5">
                         <div className="text-[11px] font-medium text-[var(--muted-foreground)]">
-                          {t('blindSpots')}
+                          {t('blindSpots')} / {t('followUpQuestions')}
                         </div>
-                        <ul className="list-disc space-y-0.5 pl-4 text-xs text-[var(--muted-foreground)]">
-                          {p.blindSpots.map((b, i) => (
-                            <li key={i}>{b}</li>
+                        <div className="space-y-1.5">
+                          {[...(p.blindSpots ?? []), ...(p.followUpQuestions ?? [])].map((q, i) => (
+                            <div
+                              key={i}
+                              className="flex items-start justify-between gap-2 rounded-md border border-dashed border-[var(--border)] px-2.5 py-1.5 text-xs"
+                            >
+                              <span className="leading-relaxed text-[var(--muted-foreground)]">{q}</span>
+                              <button
+                                type="button"
+                                onClick={() => onSaveAsOpen(q)}
+                                title={t('saveAsOpen')}
+                                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--accent)] cursor-pointer"
+                              >
+                                <CircleDashed className="h-3 w-3" />
+                                {t('saveAsOpen')}
+                              </button>
+                            </div>
                           ))}
-                        </ul>
+                        </div>
                       </div>
                     )}
 
@@ -406,13 +441,14 @@ export function WorkbenchDrawer({
                           {t('candidateSnippet')}
                         </div>
                         <p className="text-xs leading-relaxed">{p.candidateSnippet}</p>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Button
                             size="xs"
                             onClick={() =>
                               onAdoptSnippet(
                                 p.candidateSnippet,
                                 'research',
+                                'evidence',
                                 p.evidenceCards?.map((c) => ({
                                   title: c.sourceTitle,
                                   url: c.sourceUrl,
@@ -422,7 +458,7 @@ export function WorkbenchDrawer({
                             }
                           >
                             <ArrowDownToLine className="h-3 w-3" />
-                            {t('adoptBelow')}
+                            {t('adoptAsEvidence')}
                           </Button>
                           <Button
                             size="xs"
@@ -559,16 +595,27 @@ export function WorkbenchDrawer({
 
                         {br.candidateSnippet && (
                           <div className="space-y-2 border-t border-[var(--border)] pt-2.5">
-                            <p className="italic leading-relaxed text-[var(--foreground)]/90">
-                              “{br.candidateSnippet}”
+                            <p className="leading-relaxed text-[var(--foreground)]/90">
+                              {br.candidateSnippet}
                             </p>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <Button
                                 size="xs"
-                                onClick={() => onAdoptSnippet(br.candidateSnippet, 'deduction')}
+                                onClick={() =>
+                                  onAdoptSnippet(br.candidateSnippet, 'deduction', 'hypothesis')
+                                }
                               >
                                 <ArrowDownToLine className="h-3 w-3" />
-                                {t('adoptBelow')}
+                                {t('adoptAsHypothesis')}
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                onClick={() =>
+                                  onAdoptSnippet(br.candidateSnippet, 'deduction', 'breakdown')
+                                }
+                              >
+                                {t('adoptAsBreakdown')}
                               </Button>
                               <Button
                                 size="xs"
@@ -593,15 +640,23 @@ export function WorkbenchDrawer({
                     ))}
 
                     {p.missingVariables && p.missingVariables.length > 0 && (
-                      <div className="rounded-lg border border-dashed border-[var(--border)] p-3 text-xs space-y-1">
+                      <div className="rounded-lg border border-dashed border-[var(--border)] p-3 text-xs space-y-1.5">
                         <div className="font-medium text-[var(--muted-foreground)]">
                           {t('missingVariables')}
                         </div>
-                        <ul className="list-disc pl-4 space-y-0.5 text-[var(--muted-foreground)]">
-                          {p.missingVariables.map((v, i) => (
-                            <li key={i}>{v}</li>
-                          ))}
-                        </ul>
+                        {p.missingVariables.map((v, i) => (
+                          <div key={i} className="flex items-start justify-between gap-2">
+                            <span className="text-[var(--muted-foreground)] leading-relaxed">{v}</span>
+                            <button
+                              type="button"
+                              onClick={() => onSaveAsOpen(v)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--accent)] cursor-pointer"
+                            >
+                              <CircleDashed className="h-3 w-3" />
+                              {t('saveAsOpen')}
+                            </button>
+                          </div>
+                        ))}
                       </div>
                     )}
                   </div>
@@ -630,22 +685,32 @@ export function WorkbenchDrawer({
                       <div className="mr-3 space-y-2 rounded-lg border border-[var(--border)] bg-[var(--background)] p-3 leading-relaxed">
                         <p className="whitespace-pre-wrap">{p.reply}</p>
                         {p.sharpQuestion && (
-                          <div className="rounded bg-[var(--secondary)] px-2.5 py-1.5 text-[11px]">
-                            <span className="font-semibold">{t('sharpQuestion')}: </span>
-                            {p.sharpQuestion}
+                          <div className="flex items-start justify-between gap-2 rounded bg-[var(--secondary)] px-2.5 py-1.5 text-[11px]">
+                            <div>
+                              <span className="font-semibold">{t('sharpQuestion')}: </span>
+                              {p.sharpQuestion}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => onSaveAsOpen(p.sharpQuestion)}
+                              title={t('saveAsOpen')}
+                              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--accent)] cursor-pointer"
+                            >
+                              <CircleDashed className="h-3 w-3" />
+                            </button>
                           </div>
                         )}
                         {p.candidateSnippet && (
                           <div className="space-y-1.5 border-t border-[var(--border)] pt-2">
-                            <p className="italic text-[var(--muted-foreground)]">
-                              “{p.candidateSnippet}”
-                            </p>
+                            <p className="text-[var(--muted-foreground)]">{p.candidateSnippet}</p>
                             <Button
                               size="xs"
-                              onClick={() => onAdoptSnippet(p.candidateSnippet!, 'dialogue')}
+                              onClick={() =>
+                                onAdoptSnippet(p.candidateSnippet!, 'dialogue', 'explanation')
+                              }
                             >
                               <ArrowDownToLine className="h-3 w-3" />
-                              {t('adoptBelow')}
+                              {t('adoptAsExplanation')}
                             </Button>
                           </div>
                         )}
@@ -697,7 +762,37 @@ export function WorkbenchDrawer({
         {/* AUDIT TAB */}
         {activeTab === 'audit' && (
           <>
-            {/* Live Section Weight Meter */}
+            {/* Proof Inventory Card */}
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5">
+              <div className="text-xs font-medium">{t('proofInventory')}</div>
+              <div className="grid grid-cols-3 gap-1.5 text-center">
+                {BLOCK_KINDS.map((k) => (
+                  <div
+                    key={k}
+                    className="rounded-md border border-[var(--border)] bg-[var(--sidebar)] px-2 py-1.5"
+                  >
+                    <div className="font-mono text-sm font-semibold">{stats.countsByKind[k]}</div>
+                    <div className="text-[10px] text-[var(--muted-foreground)]">
+                      {t(`kind_${k}` as DictKey)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {stats.unsupportedHypothesisIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onJumpToBlock(stats.unsupportedHypothesisIds[0])}
+                  className="flex w-full items-center justify-between rounded-md border border-dashed border-zinc-400 px-2.5 py-1.5 text-left text-[11px] hover:bg-[var(--accent)] cursor-pointer"
+                >
+                  <span>
+                    {stats.unsupportedHypothesisIds.length} {t('unsupportedHypothesesWarn')}
+                  </span>
+                  <span className="underline">{t('jumpToBlock')}</span>
+                </button>
+              )}
+            </div>
+
+            {/* Live Branch Weight Meter */}
             <div className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5">
               <div className="flex items-center justify-between text-xs font-medium">
                 <span>{t('sectionWeights')}</span>
@@ -706,23 +801,25 @@ export function WorkbenchDrawer({
                 </span>
               </div>
               <div className="space-y-1.5">
-                {stats.sections.map((sec) => (
+                {stats.branches.map((br) => (
                   <button
-                    key={sec.blockId}
+                    key={br.blockId}
                     type="button"
-                    onClick={() => onJumpToBlock(sec.blockId)}
+                    onClick={() => onJumpToBlock(br.blockId)}
                     className="block w-full text-left group cursor-pointer"
                   >
                     <div className="flex items-center justify-between text-[11px]">
-                      <span className="truncate group-hover:underline">{sec.heading}</span>
+                      <span className="truncate group-hover:underline">
+                        [{t(`kind_${br.kind}` as DictKey)}] {br.label}
+                      </span>
                       <span className="font-mono text-[var(--muted-foreground)] shrink-0 ml-2">
-                        {sec.sharePct}% ({sec.charCount})
+                        {br.sharePct}% ({br.charCount})
                       </span>
                     </div>
                     <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--secondary)]">
                       <div
                         className="h-full rounded-full bg-[var(--primary)]/80"
-                        style={{ width: `${Math.max(sec.sharePct, 2)}%` }}
+                        style={{ width: `${Math.max(br.sharePct, 2)}%` }}
                       />
                     </div>
                   </button>
@@ -730,12 +827,7 @@ export function WorkbenchDrawer({
               </div>
             </div>
 
-            <Button
-              className="w-full"
-              size="sm"
-              disabled={busyKind !== null}
-              onClick={onRunAudit}
-            >
+            <Button className="w-full" size="sm" disabled={busyKind !== null} onClick={onRunAudit}>
               {busyKind === 'audit' ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -756,7 +848,9 @@ export function WorkbenchDrawer({
                   <div className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 text-xs">
-                        <span className="text-[var(--muted-foreground)]">{t('thesisClarity')}:</span>
+                        <span className="text-[var(--muted-foreground)]">
+                          {t('thesisClarity')}:
+                        </span>
                         <Badge variant="secondary">
                           {t(`clarity_${p.thesisClarity || 'mixed'}` as DictKey)}
                         </Badge>

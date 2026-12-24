@@ -207,8 +207,8 @@ describe('Thinker Worker API & Soul Invariants', () => {
         body: JSON.stringify({
           title: 'Private Essay',
           markup: {
-            schema: 'thinker-markup/v1',
-            blocks: [{ id: 'b1', kind: 'hypothesis', text: 'Only tenant A sees this', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' }],
+            schema: 'thinker-markup/v2',
+            blocks: [{ id: 'b1', kind: 'hypothesis', depth: 0, text: 'Only tenant A sees this', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' }],
           },
         }),
       },
@@ -238,8 +238,8 @@ describe('Thinker Worker API & Soul Invariants', () => {
           title: 'Stale',
           expectedRevision: 99,
           markup: {
-            schema: 'thinker-markup/v1',
-            blocks: [{ id: 'b1', kind: 'hypothesis', text: 'x', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' }],
+            schema: 'thinker-markup/v2',
+            blocks: [{ id: 'b1', kind: 'hypothesis', depth: 0, text: 'x', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' }],
           },
         }),
       },
@@ -282,7 +282,7 @@ describe('Thinker Worker API & Soul Invariants', () => {
       if (url.endsWith('/v1/chat/completions')) {
         const rawBody = String(init?.body ?? '');
         seenChatBodies.push(rawBody);
-        if (rawBody.includes('empirical research planner')) {
+        if (rawBody.includes('empirical verification planner')) {
           return new Response(
             JSON.stringify({
               model: 'gpt-4o',
@@ -292,7 +292,7 @@ describe('Thinker Worker API & Soul Invariants', () => {
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
         }
-        if (rawBody.includes('empirical verification analyst')) {
+        if (rawBody.includes('empirical proof verifier')) {
           return new Response(
             JSON.stringify({
               model: 'gpt-4o',
@@ -371,18 +371,18 @@ describe('Thinker Worker API & Soul Invariants', () => {
 
     // 1. Create document with one human block + one human-edited AI block (creates style sample)
     const initialMarkup = {
-      schema: 'thinker-markup/v1',
+      schema: 'thinker-markup/v2',
       blocks: [
         {
           id: 'b_claim',
-          kind: 'hypothesis',
+          kind: 'hypothesis', depth: 0,
           text: 'Inline autocomplete degrades structural rigor in essays.',
           origin: 'human',
           updatedAt: '2026-12-24T00:00:00Z',
         },
         {
           id: 'b_edited',
-          kind: 'paragraph',
+          kind: 'explanation', depth: 1,
           text: 'Keep AI strictly outside the prose canvas.',
           origin: 'human_edited_ai',
           aiSource: {

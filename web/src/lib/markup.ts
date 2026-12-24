@@ -1,15 +1,23 @@
 export type BlockKind =
-  | 'h1'
-  | 'h2'
-  | 'h3'
-  | 'paragraph'
-  | 'hypothesis'
   | 'question'
-  | 'quote'
-  | 'list_item';
+  | 'hypothesis'
+  | 'breakdown'
+  | 'explanation'
+  | 'evidence'
+  | 'open';
 
+export type BlockDepth = 0 | 1 | 2;
 export type BlockOrigin = 'human' | 'ai_adopted' | 'human_edited_ai';
 export type WorkbenchKind = 'research' | 'deduction' | 'dialogue';
+
+export const BLOCK_KINDS: readonly BlockKind[] = [
+  'question',
+  'hypothesis',
+  'breakdown',
+  'explanation',
+  'evidence',
+  'open',
+];
 
 export interface Citation {
   title: string;
@@ -27,19 +35,23 @@ export interface AiSourceMeta {
 export interface ThinkerBlock {
   id: string;
   kind: BlockKind;
+  depth: BlockDepth;
   text: string;
   origin: BlockOrigin;
   aiSource?: AiSourceMeta;
   updatedAt: string;
 }
 
-export interface ThinkerMarkupV1 {
-  schema: 'thinker-markup/v1';
+export interface ThinkerMarkupV2 {
+  schema: 'thinker-markup/v2';
   blocks: ThinkerBlock[];
 }
 
-export interface SectionWeight {
-  heading: string;
+export type ThinkerMarkupV1 = ThinkerMarkupV2;
+
+export interface ProofBranchWeight {
+  label: string;
+  kind: BlockKind;
   blockId: string;
   charCount: number;
   blockCount: number;
@@ -55,9 +67,9 @@ export interface DocumentStats {
   humanPct: number;
   editedAiPct: number;
   aiPct: number;
-  hypothesisCount: number;
-  questionCount: number;
-  sections: SectionWeight[];
+  countsByKind: Record<BlockKind, number>;
+  unsupportedHypothesisIds: string[];
+  branches: ProofBranchWeight[];
 }
 
 export function makeBlockId(): string {
@@ -66,10 +78,15 @@ export function makeBlockId(): string {
   return `blk_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
-export function createHumanBlock(kind: BlockKind = 'paragraph', text = ''): ThinkerBlock {
+export function createHumanBlock(
+  kind: BlockKind = 'explanation',
+  text = '',
+  depth: BlockDepth = 0,
+): ThinkerBlock {
   return {
     id: makeBlockId(),
     kind,
+    depth,
     text,
     origin: 'human',
     updatedAt: new Date().toISOString(),
@@ -79,12 +96,15 @@ export function createHumanBlock(kind: BlockKind = 'paragraph', text = ''): Thin
 export function createAdoptedAiBlock(
   text: string,
   workbenchKind: WorkbenchKind,
+  kind: BlockKind = 'evidence',
+  depth: BlockDepth = 1,
   sources?: Citation[],
 ): ThinkerBlock {
   const now = new Date().toISOString();
   return {
     id: makeBlockId(),
-    kind: 'paragraph',
+    kind,
+    depth,
     text: text.trim(),
     origin: 'ai_adopted',
     aiSource: {
@@ -112,40 +132,88 @@ export function updateBlockTextWithProvenance(block: ThinkerBlock, nextText: str
   };
 }
 
-export function computeClientStats(markup: ThinkerMarkupV1): DocumentStats {
+export function computeClientStats(markup: ThinkerMarkupV2): DocumentStats {
   let totalChars = 0;
   let humanChars = 0;
   let editedAiChars = 0;
   let aiChars = 0;
-  let hypothesisCount = 0;
-  let questionCount = 0;
 
-  const sections: Array<{ heading: string; blockId: string; charCount: number; blockCount: number }> = [];
-  let current = {
-    heading: '(Opening)',
-    blockId: markup.blocks[0]?.id ?? 'root',
-    charCount: 0,
-    blockCount: 0,
+  const countsByKind: Record<BlockKind, number> = {
+    question: 0,
+    hypothesis: 0,
+    breakdown: 0,
+    explanation: 0,
+    evidence: 0,
+    open: 0,
   };
 
-  for (const b of markup.blocks) {
+  const branches: Array<{
+    label: string;
+    kind: BlockKind;
+    blockId: string;
+    charCount: number;
+    blockCount: number;
+  }> = [];
+  let current: {
+    label: string;
+    kind: BlockKind;
+    blockId: string;
+    charCount: number;
+    blockCount: number;
+  } | null = null;
+
+  const unsupportedHypothesisIds: string[] = [];
+
+  for (let i = 0; i < markup.blocks.length; i += 1) {
+    const b = markup.blocks[i];
     const len = b.text.trim().length;
     totalChars += len;
+    countsByKind[b.kind] += 1;
+
     if (b.origin === 'human') humanChars += len;
     else if (b.origin === 'human_edited_ai') editedAiChars += len;
     else aiChars += len;
-    if (b.kind === 'hypothesis') hypothesisCount += 1;
-    if (b.kind === 'question') questionCount += 1;
 
-    if (b.kind === 'h1' || b.kind === 'h2') {
-      if (current.blockCount > 0) sections.push(current);
-      current = { heading: b.text.trim() || '(Section)', blockId: b.id, charCount: len, blockCount: 1 };
+    if (b.kind === 'hypothesis' && len > 0) {
+      let hasEvidence = false;
+      for (let j = i + 1; j < markup.blocks.length; j += 1) {
+        const next = markup.blocks[j];
+        if (next.depth <= b.depth && (next.kind === 'question' || next.kind === 'hypothesis')) {
+          break;
+        }
+        if (next.kind === 'evidence' && next.text.trim().length > 0) {
+          hasEvidence = true;
+          break;
+        }
+      }
+      if (!hasEvidence) unsupportedHypothesisIds.push(b.id);
+    }
+
+    const startsBranch =
+      b.depth === 0 && (b.kind === 'question' || b.kind === 'hypothesis' || b.kind === 'breakdown');
+    if (startsBranch) {
+      if (current) branches.push(current);
+      current = {
+        label: b.text.trim().slice(0, 48) || `(${b.kind})`,
+        kind: b.kind,
+        blockId: b.id,
+        charCount: len,
+        blockCount: 1,
+      };
+    } else if (!current) {
+      current = {
+        label: b.text.trim().slice(0, 48) || `(${b.kind})`,
+        kind: b.kind,
+        blockId: b.id,
+        charCount: len,
+        blockCount: 1,
+      };
     } else {
       current.charCount += len;
       current.blockCount += 1;
     }
   }
-  if (current.blockCount > 0) sections.push(current);
+  if (current) branches.push(current);
 
   const pct = (part: number) => (totalChars === 0 ? 0 : Math.round((part / totalChars) * 100));
   return {
@@ -157,9 +225,9 @@ export function computeClientStats(markup: ThinkerMarkupV1): DocumentStats {
     humanPct: totalChars === 0 ? 100 : pct(humanChars),
     editedAiPct: pct(editedAiChars),
     aiPct: pct(aiChars),
-    hypothesisCount,
-    questionCount,
-    sections: sections.map((s) => ({
+    countsByKind,
+    unsupportedHypothesisIds,
+    branches: branches.map((s) => ({
       ...s,
       sharePct: totalChars === 0 ? 0 : Math.round((s.charCount / totalChars) * 100),
     })),
@@ -169,97 +237,123 @@ export function computeClientStats(markup: ThinkerMarkupV1): DocumentStats {
 export function exportClientMarkdown(
   title: string,
   subtitle: string,
-  markup: ThinkerMarkupV1,
+  markup: ThinkerMarkupV2,
 ): string {
   const lines: string[] = [];
   if (title.trim()) lines.push(`# ${title.trim()}`, '');
-  if (subtitle.trim()) lines.push(`> ${subtitle.trim()}`, '');
+  if (subtitle.trim()) lines.push(subtitle.trim(), '');
 
-  let prevKind: BlockKind | null = null;
+  const citations = new Map<string, { index: number; title: string; url: string }>();
+  const registerSources = (sources?: Citation[]): string => {
+    if (!sources || sources.length === 0) return '';
+    const refs: string[] = [];
+    for (const s of sources) {
+      const url = s.url.trim();
+      if (!url) continue;
+      let existing = citations.get(url);
+      if (!existing) {
+        existing = { index: citations.size + 1, title: s.title?.trim() || url, url };
+        citations.set(url, existing);
+      }
+      refs.push(`[${existing.index}]`);
+    }
+    return refs.length > 0 ? ` ${refs.join('')}` : '';
+  };
+
   for (const block of markup.blocks) {
     const body = block.text.trim();
     if (!body) continue;
-    if (prevKind === 'list_item' && block.kind !== 'list_item') lines.push('');
+    const citeSuffix = registerSources(block.aiSource?.sources);
+    const indent = block.depth > 0 ? '  '.repeat(block.depth - 1) : '';
+
     switch (block.kind) {
-      case 'h1':
-        lines.push(`# ${body}`, '');
-        break;
-      case 'h2':
-        lines.push(`## ${body}`, '');
-        break;
-      case 'h3':
-        lines.push(`### ${body}`, '');
-        break;
-      case 'quote':
-        lines.push(body.split('\n').map((l) => `> ${l}`).join('\n'), '');
-        break;
-      case 'list_item':
-        lines.push(`- ${body}`);
+      case 'question':
+        lines.push(block.depth === 0 ? `## ${body}` : `${indent}- **Q:** ${body}`, '');
         break;
       case 'hypothesis':
-        lines.push(`**${body}**`, '');
+        lines.push(
+          block.depth === 0 ? `**${body}**${citeSuffix}` : `${indent}- **${body}**${citeSuffix}`,
+          '',
+        );
         break;
-      case 'question':
-        lines.push(`> ${body}`, '');
+      case 'breakdown':
+        lines.push(block.depth === 0 ? `### ${body}` : `${indent}- ${body}`, '');
         break;
-      default:
-        lines.push(body, '');
+      case 'explanation':
+        lines.push(
+          block.depth === 0 ? `${body}${citeSuffix}` : `${indent}- ${body}${citeSuffix}`,
+          '',
+        );
+        break;
+      case 'evidence':
+        lines.push(
+          block.depth === 0 ? `> ${body}${citeSuffix}` : `${indent}- ${body}${citeSuffix}`,
+          '',
+        );
+        break;
+      case 'open':
+        lines.push(`${indent}> [Open] ${body}`, '');
         break;
     }
-    prevKind = block.kind;
   }
+
+  if (citations.size > 0) {
+    lines.push('---', '');
+    for (const c of citations.values()) {
+      lines.push(`[${c.index}]: ${c.url} "${c.title.replace(/"/g, "'")}"`);
+    }
+    lines.push('');
+  }
+
   return `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`;
 }
 
 export function createStarterEssay(lang: 'zh' | 'en'): {
   title: string;
   subtitle: string;
-  markup: ThinkerMarkupV1;
+  markup: ThinkerMarkupV2;
 } {
   const now = new Date().toISOString();
   if (lang === 'en') {
     return {
-      title: 'Why AI-Native Writing Must Separate Thinking from Drafting',
-      subtitle: 'Notes on escaping AI slop while using live evidence and MECE deduction',
+      title: 'Why Reasoning Tools Should Look Like Proofs, Not Word Processors',
+      subtitle: 'Scope: analytical writing aimed at truth-seeking, not literary prose.',
       markup: {
-        schema: 'thinker-markup/v1',
+        schema: 'thinker-markup/v2',
         blocks: [
           {
             id: makeBlockId(),
-            kind: 'hypothesis',
-            text: 'Most "AI writing tools" degrade thinking because they collapse generation into the prose canvas, turning authors into passive editors of fluent slop.',
-            origin: 'human',
-            updatedAt: now,
-          },
-          {
-            id: makeBlockId(),
-            kind: 'paragraph',
-            text: 'Real depth emerges slowly: you state a sharp hypothesis, confront where the argument forks, test it against primary data, and rewrite every surviving claim in your own voice.',
-            origin: 'human',
-            updatedAt: now,
-          },
-          {
-            id: makeBlockId(),
             kind: 'question',
-            text: 'What empirical studies measure how LLM autocomplete affects human recall, analytical rigor, or original argument structure?',
+            depth: 0,
+            text: 'Why do most AI-assisted documents read smoothly yet fail to survive basic scrutiny?',
             origin: 'human',
             updatedAt: now,
           },
           {
             id: makeBlockId(),
-            kind: 'h2',
-            text: 'Keeping Provenance Visible',
+            kind: 'hypothesis',
+            depth: 0,
+            text: 'Heading/paragraph editors reward fluent phrasing over logical closure, and inline AI accelerates that failure.',
             origin: 'human',
             updatedAt: now,
           },
           {
             id: makeBlockId(),
-            kind: 'paragraph',
-            text: 'Treating AI-adopted sentences as visibly provisional creates healthy friction: until you rewrite a passage in your own cadence, the canvas quietly reminds you it is not yet yours.',
+            kind: 'breakdown',
+            depth: 1,
+            text: 'Split the failure into two parts: (1) unverified claims hide inside long paragraphs; (2) unanswered sub-questions get glossed over with transition sentences.',
+            origin: 'human',
+            updatedAt: now,
+          },
+          {
+            id: makeBlockId(),
+            kind: 'explanation',
+            depth: 1,
+            text: 'When every block must declare its logical role—Question, Hypothesis, Breakdown, Explanation, Evidence, or Open—a claim with zero evidence below it is immediately visible.',
             origin: 'human_edited_ai',
             aiSource: {
               originalText:
-                'By visually distinguishing AI-generated suggestions from human-authored paragraphs, writers are gently reminded to review, refine, and personalize adopted passages before publication.',
+                'By structurally categorizing textual units into explicit argumentative primitives, writers are empowered to seamlessly diagnose evidentiary gaps across their manuscript.',
               workbenchKind: 'deduction',
               adoptedAt: now,
             },
@@ -267,15 +361,24 @@ export function createStarterEssay(lang: 'zh' | 'en'): {
           },
           {
             id: makeBlockId(),
-            kind: 'paragraph',
-            text: 'Press ⌘K on any claim or question above to summon the isolated Workbench for live web research via Norm, MECE branch deduction, or parallel dialogue.',
+            kind: 'evidence',
+            depth: 1,
+            text: 'Press ⌘⇧R on any Hypothesis above to fetch live empirical data via Norm web search and adopt grounded citations directly as Evidence nodes.',
             origin: 'ai_adopted',
             aiSource: {
               originalText:
-                'Press ⌘K on any claim or question above to summon the isolated Workbench for live web research via Norm, MECE branch deduction, or parallel dialogue.',
-              workbenchKind: 'dialogue',
+                'Press ⌘⇧R on any Hypothesis above to fetch live empirical data via Norm web search and adopt grounded citations directly as Evidence nodes.',
+              workbenchKind: 'research',
               adoptedAt: now,
             },
+            updatedAt: now,
+          },
+          {
+            id: makeBlockId(),
+            kind: 'open',
+            depth: 0,
+            text: 'At what essay length does strict logical indentation stop helping and require a separate graph view?',
+            origin: 'human',
             updatedAt: now,
           },
         ],
@@ -284,47 +387,44 @@ export function createStarterEssay(lang: 'zh' | 'en'): {
   }
 
   return {
-    title: '为什么真正的 AI-Native 写作必须把「推演」与「正文」隔离',
-    subtitle: '关于摆脱 AI Slop、用实时证据与完备推演逼出深度思考的一份草稿',
+    title: '为什么深度思考工具应该像做数学证明，而不是排版软件',
+    subtitle: '边界：只讨论以求真和论证为目标的思考写作，不讨论文学散文。',
     markup: {
-      schema: 'thinker-markup/v1',
+      schema: 'thinker-markup/v2',
       blocks: [
         {
           id: makeBlockId(),
-          kind: 'hypothesis',
-          text: '现有文档工具的 AI 插件之所以容易产出流利但空洞的 Slop，本质原因在于把「生成」直接灌进了「正文」，剥夺了人类看着自己思路一点点长出来的过程。',
-          origin: 'human',
-          updatedAt: now,
-        },
-        {
-          id: makeBlockId(),
-          kind: 'paragraph',
-          text: '真正困难的从来不是把句子写通顺，而是三件事：提出猜想后论证迅速分裂、容易头轻脚重收不回来；遇到盲区时缺少完备严谨的分支推演；以及每条核心判断背后缺少扎实的一手数据支撑。',
-          origin: 'human',
-          updatedAt: now,
-        },
-        {
-          id: makeBlockId(),
           kind: 'question',
-          text: '目前有哪些实证研究量化了「行内 AI 自动续写」对人类写作者论证深度、批判性思考与观点同质化的影响？',
+          depth: 0,
+          text: '为什么用现有文档工具加 AI 插件写出来的文章，读起来很顺，细看却经不起推敲？',
           origin: 'human',
           updatedAt: now,
         },
         {
           id: makeBlockId(),
-          kind: 'h2',
-          text: '让人机边界始终轻度可见',
+          kind: 'hypothesis',
+          depth: 0,
+          text: '传统「标题 + 正文」排版奖励修辞流畅而非逻辑闭合，行内 AI 续写把这种缺陷放大了。',
           origin: 'human',
           updatedAt: now,
         },
         {
           id: makeBlockId(),
-          kind: 'paragraph',
-          text: '把挑进正文的 AI 片段显式标成「尚未手洗的暂存态」，会制造一种恰到好处的摩擦力：只要还没用自己的节奏重写一遍，页面就会安静提醒你——这段话还不真正属于你。',
+          kind: 'breakdown',
+          depth: 1,
+          text: '具体拆成两个病灶：一是未经核验的判断藏在长段文字里看不见；二是没想明白的子问题被过渡句糊弄过去了。',
+          origin: 'human',
+          updatedAt: now,
+        },
+        {
+          id: makeBlockId(),
+          kind: 'explanation',
+          depth: 1,
+          text: '只保留「问题、猜想、拆解、解释、证据、开放」六类逻辑组件后，哪条猜想下面没有证据、哪个拆解没有收尾，一眼就能看清。',
           origin: 'human_edited_ai',
           aiSource: {
             originalText:
-              '通过在编辑器中对 AI 生成并被用户采纳的文本进行轻度视觉标记，可以有效提醒创作者对内容进行进一步审校和个性化润色，从而提升最终文章的原创性与风格一致性。',
+              '通过将文本单元显式抽象为具备严格逻辑语义的论证原语，创作者得以在写作过程中直观洞察论据缺失与逻辑断层，从而全面赋能深度思考。',
             workbenchKind: 'deduction',
             adoptedAt: now,
           },
@@ -332,15 +432,24 @@ export function createStarterEssay(lang: 'zh' | 'en'): {
         },
         {
           id: makeBlockId(),
-          kind: 'paragraph',
-          text: '将光标停在上方任意一条猜想或问题上，按 ⌘K（或 Ctrl+K）即可在正文之外呼出专属工作台，通过 Norm 发起联网求证、MECE 分支推演或并行追问。',
+          kind: 'evidence',
+          depth: 1,
+          text: '把光标停在上方任意一条猜想或问题上，按 ⌘⇧R 可通过 Norm 联网查证一手数据，再将核验结果采纳为带真实出处的证据节点。',
           origin: 'ai_adopted',
           aiSource: {
             originalText:
-              '将光标停在上方任意一条猜想或问题上，按 ⌘K（或 Ctrl+K）即可在正文之外呼出专属工作台，通过 Norm 发起联网求证、MECE 分支推演或并行追问。',
-            workbenchKind: 'dialogue',
+              '把光标停在上方任意一条猜想或问题上，按 ⌘⇧R 可通过 Norm 联网查证一手数据，再将核验结果采纳为带真实出处的证据节点。',
+            workbenchKind: 'research',
             adoptedAt: now,
           },
+          updatedAt: now,
+        },
+        {
+          id: makeBlockId(),
+          kind: 'open',
+          depth: 0,
+          text: '当论证超过多少步时，单栏缩进的证明视图会不够用，需要引入跨节点引用？',
+          origin: 'human',
           updatedAt: now,
         },
       ],

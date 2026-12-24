@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  PLAIN_LANGUAGE_DISCIPLINE,
+  buildDeductionMessages,
   extractJsonFromModelOutput,
   formatStyleCalibration,
   verifyEvidenceCards,
 } from '../src/prompts';
 
-describe('Prompt Grounding & Style Calibration', () => {
+describe('Prompt Grounding, Plain Language Discipline & Style Calibration', () => {
   it('filters out hallucinated citation URLs not present in Norm search results', () => {
     const realSources = [
       { url: 'https://example.org/study-2026', title: 'Empirical Study 2026', snippet: 'Key metric 42%' },
@@ -32,6 +34,22 @@ describe('Prompt Grounding & Style Calibration', () => {
     const verified = verifyEvidenceCards(llmCards, realSources);
     expect(verified).toHaveLength(1);
     expect(verified[0].sourceUrl).toBe('https://example.org/study-2026');
+  });
+
+  it('embeds plain-language anti-fluff discipline in deduction prompts', () => {
+    const msgs = buildDeductionMessages({
+      title: 'Test Proof',
+      block: { id: 'b1', kind: 'hypothesis', depth: 0, text: 'Claim A', origin: 'human', updatedAt: '' },
+      markup: {
+        schema: 'thinker-markup/v2',
+        blocks: [{ id: 'b1', kind: 'hypothesis', depth: 0, text: 'Claim A', origin: 'human', updatedAt: '' }],
+      },
+      userPrompt: '',
+      styleSamples: [],
+      lang: 'zh',
+    });
+    expect(msgs[0].content).toContain(PLAIN_LANGUAGE_DISCIPLINE);
+    expect(msgs[0].content).toContain('FORBID ornate rhetoric');
   });
 
   it('injects AI->Human rewrite pairs into style calibration prompt', () => {

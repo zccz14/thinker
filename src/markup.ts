@@ -1,14 +1,19 @@
 import { fail } from './http';
 
+/**
+ * thinker-markup/v2 — Proof-Oriented Logical Primitives.
+ * Strips away typographical structuralism (H1/H2/H3/paragraph) and models an essay
+ * strictly as a chain of logical proof steps.
+ */
 export type BlockKind =
-  | 'h1'
-  | 'h2'
-  | 'h3'
-  | 'paragraph'
-  | 'hypothesis'
   | 'question'
-  | 'quote'
-  | 'list_item';
+  | 'hypothesis'
+  | 'breakdown'
+  | 'explanation'
+  | 'evidence'
+  | 'open';
+
+export type BlockDepth = 0 | 1 | 2;
 
 export type BlockOrigin = 'human' | 'ai_adopted' | 'human_edited_ai';
 export type WorkbenchKind = 'research' | 'deduction' | 'dialogue';
@@ -29,19 +34,23 @@ export interface AiSourceMeta {
 export interface ThinkerBlock {
   id: string;
   kind: BlockKind;
+  depth: BlockDepth;
   text: string;
   origin: BlockOrigin;
   aiSource?: AiSourceMeta;
   updatedAt: string;
 }
 
-export interface ThinkerMarkupV1 {
-  schema: 'thinker-markup/v1';
+export interface ThinkerMarkupV2 {
+  schema: 'thinker-markup/v2';
   blocks: ThinkerBlock[];
 }
 
-export interface SectionWeight {
-  heading: string;
+export type ThinkerMarkup = ThinkerMarkupV2;
+
+export interface ProofBranchWeight {
+  label: string;
+  kind: BlockKind;
   blockId: string;
   charCount: number;
   blockCount: number;
@@ -57,9 +66,9 @@ export interface DocumentStats {
   humanPct: number;
   editedAiPct: number;
   aiPct: number;
-  hypothesisCount: number;
-  questionCount: number;
-  sections: SectionWeight[];
+  countsByKind: Record<BlockKind, number>;
+  unsupportedHypothesisIds: string[];
+  branches: ProofBranchWeight[];
 }
 
 export interface ExtractedStyleEdit {
@@ -68,9 +77,16 @@ export interface ExtractedStyleEdit {
   humanText: string;
 }
 
-const VALID_KINDS = new Set<BlockKind>([
-  'h1', 'h2', 'h3', 'paragraph', 'hypothesis', 'question', 'quote', 'list_item',
-]);
+export const BLOCK_KINDS: readonly BlockKind[] = [
+  'question',
+  'hypothesis',
+  'breakdown',
+  'explanation',
+  'evidence',
+  'open',
+];
+
+const VALID_KINDS = new Set<BlockKind>(BLOCK_KINDS);
 const VALID_ORIGINS = new Set<BlockOrigin>(['human', 'ai_adopted', 'human_edited_ai']);
 const VALID_WORKBENCH_KINDS = new Set<WorkbenchKind>(['research', 'deduction', 'dialogue']);
 
@@ -92,19 +108,70 @@ export function isMeaningfulStyleEdit(aiText: string, humanText: string): boolea
   return diffs >= 4;
 }
 
-export function parseMarkup(input: unknown): ThinkerMarkupV1 {
+function clampDepth(raw: unknown): BlockDepth {
+  if (raw === 1 || raw === 2) return raw;
+  return 0;
+}
+
+function mapLegacyV1Kind(raw: unknown): BlockKind {
+  switch (raw) {
+    case 'question':
+      return 'question';
+    case 'hypothesis':
+      return 'hypothesis';
+    case 'h1':
+    case 'h2':
+    case 'h3':
+      return 'breakdown';
+    case 'quote':
+      return 'evidence';
+    case 'list_item':
+    case 'paragraph':
+    default:
+      return 'explanation';
+  }
+}
+
+/**
+ * Upgrades legacy thinker-markup/v1 rows stored in D1 to v2 on read.
+ * All writes strictly require thinker-markup/v2.
+ */
+export function upgradeStoredMarkup(raw: unknown): ThinkerMarkupV2 {
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    !Array.isArray(raw) &&
+    (raw as Record<string, unknown>).schema === 'thinker-markup/v1'
+  ) {
+    const legacy = raw as { blocks?: Array<Record<string, unknown>> };
+    const converted = {
+      schema: 'thinker-markup/v2',
+      blocks: Array.isArray(legacy.blocks)
+        ? legacy.blocks.map((b) => ({
+            ...b,
+            kind: mapLegacyV1Kind(b.kind),
+            depth: b.kind === 'list_item' ? 1 : 0,
+          }))
+        : [],
+    };
+    return parseMarkup(converted);
+  }
+  return parseMarkup(raw);
+}
+
+export function parseMarkup(input: unknown): ThinkerMarkupV2 {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    fail(400, 'invalid_markup', 'Markup must be a ThinkerMarkupV1 object');
+    fail(400, 'invalid_markup', 'Markup must be a ThinkerMarkupV2 object');
   }
   const obj = input as Record<string, unknown>;
-  if (obj.schema !== 'thinker-markup/v1') {
-    fail(400, 'invalid_markup_schema', 'Markup schema must be "thinker-markup/v1"');
+  if (obj.schema !== 'thinker-markup/v2') {
+    fail(400, 'invalid_markup_schema', 'Markup schema must be "thinker-markup/v2"');
   }
   if (!Array.isArray(obj.blocks)) {
     fail(400, 'invalid_markup_blocks', 'Markup blocks must be an array');
   }
   if (obj.blocks.length > 600) {
-    fail(400, 'too_many_blocks', 'A single essay may contain at most 600 blocks in V1');
+    fail(400, 'too_many_blocks', 'A single proof may contain at most 600 logical nodes in V1');
   }
 
   const seenIds = new Set<string>();
@@ -124,12 +191,18 @@ export function parseMarkup(input: unknown): ThinkerMarkupV1 {
 
     const kind = b.kind as BlockKind;
     if (!VALID_KINDS.has(kind)) {
-      fail(400, 'invalid_block_kind', `Unsupported block kind: ${String(b.kind)}`);
+      fail(
+        400,
+        'invalid_block_kind',
+        `Unsupported logical component kind: ${String(b.kind)}. Expected one of: ${BLOCK_KINDS.join(', ')}`,
+      );
     }
+
+    const depth = clampDepth(b.depth);
 
     const text = typeof b.text === 'string' ? b.text : '';
     if (text.length > 20_000) {
-      fail(400, 'block_too_long', 'A single block cannot exceed 20,000 characters');
+      fail(400, 'block_too_long', 'A single logical node cannot exceed 20,000 characters');
     }
 
     let origin = b.origin as BlockOrigin;
@@ -191,6 +264,7 @@ export function parseMarkup(input: unknown): ThinkerMarkupV1 {
     blocks.push({
       id,
       kind,
+      depth,
       text,
       origin,
       ...(aiSource ? { aiSource } : {}),
@@ -198,100 +272,189 @@ export function parseMarkup(input: unknown): ThinkerMarkupV1 {
     });
   }
 
-  return { schema: 'thinker-markup/v1', blocks };
+  return { schema: 'thinker-markup/v2', blocks };
 }
 
+/**
+ * Renders thinker-markup/v2 proof nodes into clean, plain Markdown.
+ * Strips all internal human/AI provenance metadata; collects verified evidence URLs
+ * into a clean reference list and keeps unresolved open problems explicit.
+ */
 export function exportCleanMarkdown(
   title: string,
   subtitle: string,
-  markup: ThinkerMarkupV1,
+  markup: ThinkerMarkupV2,
 ): string {
   const lines: string[] = [];
   const cleanTitle = title.trim();
   const cleanSubtitle = subtitle.trim();
 
   if (cleanTitle) lines.push(`# ${cleanTitle}`, '');
-  if (cleanSubtitle) lines.push(`> ${cleanSubtitle}`, '');
+  if (cleanSubtitle) lines.push(cleanSubtitle, '');
 
-  let prevKind: BlockKind | null = null;
+  const citations = new Map<string, { index: number; title: string; url: string }>();
+  const registerSources = (sources?: Citation[]): string => {
+    if (!sources || sources.length === 0) return '';
+    const refs: string[] = [];
+    for (const s of sources) {
+      const url = s.url.trim();
+      if (!url) continue;
+      let existing = citations.get(url);
+      if (!existing) {
+        existing = { index: citations.size + 1, title: s.title?.trim() || url, url };
+        citations.set(url, existing);
+      }
+      refs.push(`[${existing.index}]`);
+    }
+    return refs.length > 0 ? ` ${refs.join('')}` : '';
+  };
+
   for (const block of markup.blocks) {
     const body = block.text.trim();
     if (!body) continue;
-    if (prevKind === 'list_item' && block.kind !== 'list_item') lines.push('');
+    const citeSuffix = registerSources(block.aiSource?.sources);
+    const indent = block.depth > 0 ? '  '.repeat(block.depth - 1) : '';
 
     switch (block.kind) {
-      case 'h1':
-        lines.push(`# ${body}`, '');
-        break;
-      case 'h2':
-        lines.push(`## ${body}`, '');
-        break;
-      case 'h3':
-        lines.push(`### ${body}`, '');
-        break;
-      case 'quote':
-        lines.push(body.split('\n').map((l) => `> ${l}`).join('\n'), '');
-        break;
-      case 'list_item':
-        lines.push(`- ${body}`);
+      case 'question':
+        if (block.depth === 0) {
+          lines.push(`## ${body}`, '');
+        } else {
+          lines.push(`${indent}- **Q:** ${body}`, '');
+        }
         break;
       case 'hypothesis':
-        lines.push(`**${body}**`, '');
+        if (block.depth === 0) {
+          lines.push(`**${body}**${citeSuffix}`, '');
+        } else {
+          lines.push(`${indent}- **${body}**${citeSuffix}`, '');
+        }
         break;
-      case 'question':
-        lines.push(`> ${body}`, '');
+      case 'breakdown':
+        if (block.depth === 0) {
+          lines.push(`### ${body}`, '');
+        } else {
+          lines.push(`${indent}- ${body}`, '');
+        }
         break;
-      case 'paragraph':
-      default:
-        lines.push(body, '');
+      case 'explanation':
+        if (block.depth === 0) {
+          lines.push(`${body}${citeSuffix}`, '');
+        } else {
+          lines.push(`${indent}- ${body}${citeSuffix}`, '');
+        }
+        break;
+      case 'evidence':
+        if (block.depth === 0) {
+          lines.push(`> ${body}${citeSuffix}`, '');
+        } else {
+          lines.push(`${indent}- ${body}${citeSuffix}`, '');
+        }
+        break;
+      case 'open':
+        lines.push(`${indent}> [Open] ${body}`, '');
         break;
     }
-    prevKind = block.kind;
+  }
+
+  if (citations.size > 0) {
+    lines.push('---', '');
+    for (const c of citations.values()) {
+      lines.push(`[${c.index}]: ${c.url} "${c.title.replace(/"/g, "'")}"`);
+    }
+    lines.push('');
   }
 
   return `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`;
 }
 
-export function computeDocumentStats(markup: ThinkerMarkupV1): DocumentStats {
+export function computeDocumentStats(markup: ThinkerMarkupV2): DocumentStats {
   let totalChars = 0;
   let humanChars = 0;
   let editedAiChars = 0;
   let aiChars = 0;
-  let hypothesisCount = 0;
-  let questionCount = 0;
 
-  const sections: Array<{ heading: string; blockId: string; charCount: number; blockCount: number }> = [];
-  let currentSection = {
-    heading: '(Opening)',
-    blockId: markup.blocks[0]?.id ?? 'root',
-    charCount: 0,
-    blockCount: 0,
+  const countsByKind: Record<BlockKind, number> = {
+    question: 0,
+    hypothesis: 0,
+    breakdown: 0,
+    explanation: 0,
+    evidence: 0,
+    open: 0,
   };
 
-  for (const block of markup.blocks) {
+  const branches: Array<{
+    label: string;
+    kind: BlockKind;
+    blockId: string;
+    charCount: number;
+    blockCount: number;
+  }> = [];
+  let currentBranch: {
+    label: string;
+    kind: BlockKind;
+    blockId: string;
+    charCount: number;
+    blockCount: number;
+  } | null = null;
+
+  const unsupportedHypothesisIds: string[] = [];
+
+  for (let i = 0; i < markup.blocks.length; i += 1) {
+    const block = markup.blocks[i];
     const chars = block.text.trim().length;
     totalChars += chars;
+    countsByKind[block.kind] += 1;
+
     if (block.origin === 'human') humanChars += chars;
     else if (block.origin === 'human_edited_ai') editedAiChars += chars;
     else aiChars += chars;
 
-    if (block.kind === 'hypothesis') hypothesisCount += 1;
-    if (block.kind === 'question') questionCount += 1;
+    // Check whether a hypothesis has at least one following evidence block before the next root question/hypothesis
+    if (block.kind === 'hypothesis' && chars > 0) {
+      let hasEvidence = false;
+      for (let j = i + 1; j < markup.blocks.length; j += 1) {
+        const next = markup.blocks[j];
+        if (next.depth <= block.depth && (next.kind === 'question' || next.kind === 'hypothesis')) {
+          break;
+        }
+        if (next.kind === 'evidence' && next.text.trim().length > 0) {
+          hasEvidence = true;
+          break;
+        }
+      }
+      if (!hasEvidence) unsupportedHypothesisIds.push(block.id);
+    }
 
-    if (block.kind === 'h1' || block.kind === 'h2') {
-      if (currentSection.blockCount > 0) sections.push(currentSection);
-      currentSection = {
-        heading: block.text.trim() || '(Untitled Section)',
+    const startsBranch =
+      block.depth === 0 &&
+      (block.kind === 'question' || block.kind === 'hypothesis' || block.kind === 'breakdown');
+
+    if (startsBranch) {
+      if (currentBranch) branches.push(currentBranch);
+      currentBranch = {
+        label: block.text.trim().slice(0, 48) || `(${block.kind})`,
+        kind: block.kind,
         blockId: block.id,
         charCount: chars,
         blockCount: 1,
       };
     } else {
-      currentSection.charCount += chars;
-      currentSection.blockCount += 1;
+      if (!currentBranch) {
+        currentBranch = {
+          label: block.text.trim().slice(0, 48) || `(${block.kind})`,
+          kind: block.kind,
+          blockId: block.id,
+          charCount: chars,
+          blockCount: 1,
+        };
+      } else {
+        currentBranch.charCount += chars;
+        currentBranch.blockCount += 1;
+      }
     }
   }
-  if (currentSection.blockCount > 0) sections.push(currentSection);
+  if (currentBranch) branches.push(currentBranch);
 
   const pct = (part: number): number =>
     totalChars === 0 ? 0 : Math.round((part / totalChars) * 100);
@@ -305,16 +468,16 @@ export function computeDocumentStats(markup: ThinkerMarkupV1): DocumentStats {
     humanPct: totalChars === 0 ? 100 : pct(humanChars),
     editedAiPct: pct(editedAiChars),
     aiPct: pct(aiChars),
-    hypothesisCount,
-    questionCount,
-    sections: sections.map((sec) => ({
-      ...sec,
-      sharePct: totalChars === 0 ? 0 : Math.round((sec.charCount / totalChars) * 100),
+    countsByKind,
+    unsupportedHypothesisIds,
+    branches: branches.map((b) => ({
+      ...b,
+      sharePct: totalChars === 0 ? 0 : Math.round((b.charCount / totalChars) * 100),
     })),
   };
 }
 
-export function extractStyleEdits(markup: ThinkerMarkupV1): ExtractedStyleEdit[] {
+export function extractStyleEdits(markup: ThinkerMarkupV2): ExtractedStyleEdit[] {
   const edits: ExtractedStyleEdit[] = [];
   for (const block of markup.blocks) {
     if (
