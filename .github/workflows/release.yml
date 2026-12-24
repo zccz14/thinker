@@ -1,0 +1,106 @@
+name: release
+
+on:
+  workflow_run:
+    workflows: [pr-check]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require Cloudflare credentials
+        env:
+          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=""
+          [ -n "$TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -n "$ACCOUNT" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          if [ -n "$missing" ]; then
+            echo "::error title=Missing deploy secrets::Missing:$missing"
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.15.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Apply D1 migrations
+        run: pnpm db:migrate
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      - name: Build
+        run: pnpm build
+      - name: Compute attestation
+        id: attest
+        run: |
+          set -euo pipefail
+          json="$(node scripts/attest.mjs)"
+          source_sha256="$(printf '%s' "$json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).source_sha256))')"
+          assets_sha256="$(printf '%s' "$json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).assets_sha256))')"
+          test -n "$source_sha256" && test -n "$assets_sha256"
+          echo "source_sha256=$source_sha256" >> "$GITHUB_OUTPUT"
+          echo "assets_sha256=$assets_sha256" >> "$GITHUB_OUTPUT"
+      - name: Build with attestation and deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ATTEST_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ATTEST_SOURCE_SHA256: ${{ steps.attest.outputs.source_sha256 }}
+          ATTEST_ASSETS_SHA256: ${{ steps.attest.outputs.assets_sha256 }}
+          ATTEST_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          export ATTEST_BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          pnpm build
+          verify="$(node scripts/attest.mjs)"
+          verify_source="$(printf '%s' "$verify" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).source_sha256))')"
+          verify_assets="$(printf '%s' "$verify" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).assets_sha256))')"
+          test "$verify_source" = "$ATTEST_SOURCE_SHA256"
+          test "$verify_assets" = "$ATTEST_ASSETS_SHA256"
+          pnpm exec cf deploy --prebuilt --force
+      - name: Smoke test & verify live attestation
+        run: |
+          set -euo pipefail
+          base=https://thinker.ntnl.io
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$base/")
+          test "$code" = 200 || { echo "::error::Landing returned $code"; exit 1; }
+          health=$(curl -sS --max-time 20 "$base/api/health")
+          case "$health" in
+            *'"service":"thinker"'*) echo "Health OK: $health" ;;
+            *) echo "::error::Bad health: $health"; exit 1 ;;
+          esac
+          built_source='${{ steps.attest.outputs.source_sha256 }}'
+          built_assets='${{ steps.attest.outputs.assets_sha256 }}'
+          for attempt in $(seq 1 18); do
+            body=$(curl -sS --max-time 20 -H 'Cache-Control: no-cache' "$base/api/attestation?t=$(date +%s%N)")
+            live_source=$(printf '%s' "$body" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).source_sha256)}catch{console.log("")}})')
+            live_assets=$(printf '%s' "$body" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).assets_sha256)}catch{console.log("")}})')
+            if [ "$live_source" = "$built_source" ] && [ "$live_assets" = "$built_assets" ]; then
+              echo "Attestation verified on attempt $attempt"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Attestation did not match within 90s"
+          exit 1
