@@ -1014,3 +1014,110 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
     expect(okJson.entry.payload.branches[0].hypothesis).not.toContain('<think>');
   });
 });
+
+describe('Norm Responses max_output_tokens adaptation', () => {
+  it('parses lower max_output_tokens caps from upstream 400 error messages', async () => {
+    const { resolveLowerMaxTokensFromError } = await import('../src/norm');
+    expect(resolveLowerMaxTokensFromError('max_tokens: 16384 > 8192', 16384)).toBe(8192);
+    expect(
+      resolveLowerMaxTokensFromError('max_output_tokens must be <= 4096 for this model', 16384),
+    ).toBe(4096);
+    expect(
+      resolveLowerMaxTokensFromError('Invalid max_tokens: valid range [1, 8192]', 16384),
+    ).toBe(8192);
+    expect(
+      resolveLowerMaxTokensFromError('max_tokens exceeds model limit', 16384),
+    ).toBe(8192);
+    expect(
+      resolveLowerMaxTokensFromError('unrelated validation error', 16384),
+    ).toBeNull();
+  });
+
+  it('auto-escalates max_output_tokens once on response.incomplete(max_output_tokens) and accumulates cost', async () => {
+    const { normRespond } = await import('../src/norm');
+    const seenMax: number[] = [];
+    let attempt = 0;
+
+    const res = await normRespond(
+      'https://norm.test',
+      'sk-norm-test-key',
+      {
+        model: 'gpt-5.2',
+        messages: [
+          { role: 'system', content: 'Return JSON.' },
+          { role: 'user', content: 'Analyze.' },
+        ],
+        maxTokens: 16384,
+        jsonMode: true,
+      },
+      async (_url, init) => {
+        attempt += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { max_output_tokens?: number };
+        seenMax.push(body.max_output_tokens ?? -1);
+        if (attempt === 1) {
+          const sse =
+            'event: response.reasoning_text.delta\n' +
+            'data: {"type":"response.reasoning_text.delta","delta":"thinking..."}\n\n' +
+            'event: response.incomplete\n' +
+            'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"cost_usd_nanos":1200}}\n\n';
+          return new Response(sse, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }
+        const sse =
+          'event: response.output_text.delta\n' +
+          'data: {"type":"response.output_text.delta","delta":"{\\"ok\\":true}"}\n\n' +
+          'event: response.completed\n' +
+          'data: {"type":"response.completed","response":{"status":"completed","model":"gpt-5.2","cost_usd_nanos":2500,"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\\"ok\\":true}"}]}]}}\n\n';
+        return new Response(sse, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      },
+    );
+
+    expect(seenMax).toEqual([16384, 32768]);
+    expect(res.content).toBe('{"ok":true}');
+    expect(res.costNanos).toBe(3700);
+  });
+
+  it('auto-steps down max_output_tokens once when upstream rejects 16384 with HTTP 400 ceiling error', async () => {
+    const { normRespond } = await import('../src/norm');
+    const seenMax: number[] = [];
+    let attempt = 0;
+
+    const res = await normRespond(
+      'https://norm.test',
+      'sk-norm-test-key',
+      {
+        model: 'deepseek-chat',
+        messages: [{ role: 'user', content: 'Hello' }],
+        maxTokens: 16384,
+      },
+      async (_url, init) => {
+        attempt += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { max_output_tokens?: number };
+        seenMax.push(body.max_output_tokens ?? -1);
+        if (attempt === 1) {
+          return new Response(
+            JSON.stringify({
+              error: { message: 'Invalid max_tokens: 16384 > 8192 maximum allowed' },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        const sse =
+          'event: response.completed\n' +
+          'data: {"type":"response.completed","response":{"status":"completed","model":"deepseek-chat","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}}\n\n';
+        return new Response(sse, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      },
+    );
+
+    expect(seenMax).toEqual([16384, 8192]);
+    expect(res.content).toBe('done');
+  });
+});

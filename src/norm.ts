@@ -52,7 +52,8 @@ const NON_CHAT_PREFIXES = ['whisper', 'tts-', 'dall-e', 'gpt-image', 'text-embed
 const MAX_NORM_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MODELS_TIMEOUT_MS = 15_000;
 const SEARCH_TIMEOUT_MS = 25_000;
-const RESPOND_TIMEOUT_MS = 90_000;
+const RESPOND_TIMEOUT_MS = 120_000;
+export const MAX_AUTO_OUTPUT_TOKENS = 32_768;
 
 function cleanBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, '');
@@ -153,12 +154,19 @@ function safeUpstreamErrorMessage(status: number): { code: string; message: stri
   }
 }
 
-async function parseNormError(res: Response): Promise<{ code: string; message: string }> {
+async function parseNormError(
+  res: Response,
+  attemptedMaxTokens?: number,
+): Promise<{ code: string; message: string; suggestedMaxTokens: number | null }> {
   // Drain body safely up to 8 KiB so connections close cleanly, but never persist raw third-party payloads
   const raw = await readBoundedText(res, 8192, () => {
     throw new Error('error_body_truncated');
   }).catch(() => '');
   const fallback = safeUpstreamErrorMessage(res.status);
+  const suggestedMaxTokens =
+    res.status === 400 && typeof attemptedMaxTokens === 'number'
+      ? resolveLowerMaxTokensFromError(raw, attemptedMaxTokens)
+      : null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const errObj = asRecord(parsed.error) ?? parsed;
@@ -166,9 +174,9 @@ async function parseNormError(res: Response): Promise<{ code: string; message: s
       typeof errObj.code === 'string' && /^[a-z0-9_.-]{2,64}$/i.test(errObj.code)
         ? errObj.code
         : fallback.code;
-    return { code: rawCode, message: redactSecrets(fallback.message) };
+    return { code: rawCode, message: redactSecrets(fallback.message), suggestedMaxTokens };
   } catch {
-    return fallback;
+    return { ...fallback, suggestedMaxTokens };
   }
 }
 
@@ -385,11 +393,16 @@ function finalizeResponsesPayload(
   if (status === 'incomplete') {
     const incomplete = asRecord(payload?.incomplete_details);
     const reason = typeof incomplete?.reason === 'string' ? incomplete.reason : 'incomplete';
-    if (reason === 'max_output_tokens' && (sawReasoningStream || !fallbackDeltaText.trim())) {
+    const partialCost = Math.max(costNanos, readCostNanos(payload, headers));
+    if (reason === 'max_output_tokens') {
+      const reasoningExhausted = sawReasoningStream || !fallbackDeltaText.trim();
       fail(
         502,
-        'norm_reasoning_exhausted',
-        'Model spent its output budget on internal reasoning before completing the answer. Please retry or switch models.',
+        reasoningExhausted ? 'norm_reasoning_exhausted' : 'norm_max_output_tokens',
+        reasoningExhausted
+          ? 'Model spent its output budget on internal reasoning before completing the answer. Please retry or switch models.'
+          : 'Norm response hit max_output_tokens before completing the answer. Please retry with a shorter focus or switch models.',
+        { reason: 'max_output_tokens', costNanos: partialCost },
       );
     }
     fail(502, 'norm_incomplete_response', `Norm response ended incomplete (${reason}).`);
@@ -406,10 +419,12 @@ function finalizeResponsesPayload(
 
   if (!content) {
     if (fromOutput.hasReasoning || sawReasoningStream) {
+      const partialCost = Math.max(costNanos, readCostNanos(payload, headers));
       fail(
         502,
         'norm_reasoning_exhausted',
         'Model spent its output budget on internal reasoning before producing a final answer. Please retry or switch models.',
+        { reason: 'max_output_tokens', costNanos: partialCost },
       );
     }
     fail(502, 'norm_empty_response', 'Norm returned an empty response');
@@ -494,6 +509,18 @@ async function parseResponsesSse(
       const respObj = asRecord(frame.response) ?? frame;
       const incomplete = asRecord(respObj.incomplete_details);
       const reason = typeof incomplete?.reason === 'string' ? incomplete.reason : 'incomplete';
+      const partialCost = Math.max(costNanos, readCostNanos(respObj, res.headers));
+      if (reason === 'max_output_tokens') {
+        const reasoningExhausted = sawReasoning || !deltaText.trim();
+        fail(
+          502,
+          reasoningExhausted ? 'norm_reasoning_exhausted' : 'norm_max_output_tokens',
+          reasoningExhausted
+            ? 'Model spent its output budget on internal reasoning before completing the answer. Please retry or switch models.'
+            : 'Norm stream ended incomplete (max_output_tokens).',
+          { reason: 'max_output_tokens', costNanos: partialCost },
+        );
+      }
       fail(502, 'norm_incomplete_response', `Norm stream ended incomplete (${reason}).`);
     }
 
@@ -588,50 +615,134 @@ export async function normRespond(
       content: m.content,
     }));
 
-  const body: Record<string, unknown> = {
-    model: options.model,
-    ...(instructions ? { instructions } : {}),
-    input,
-    stream: true,
-    store: false,
+  const sendOnce = async (maxTokensOverride?: number): Promise<NormChatResponse> => {
+    const body: Record<string, unknown> = {
+      model: options.model,
+      ...(instructions ? { instructions } : {}),
+      input,
+      stream: true,
+      store: false,
+    };
+    if (typeof options.temperature === 'number') body.temperature = options.temperature;
+    if (typeof maxTokensOverride === 'number') body.max_output_tokens = maxTokensOverride;
+    if (options.jsonMode) {
+      body.text = { format: { type: 'json_object' } };
+    }
+
+    const res = await fetchWithTimeout(
+      fetcher,
+      `${cleanBaseUrl(baseUrl)}/v1/responses`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      },
+      RESPOND_TIMEOUT_MS,
+    );
+
+    if (!res.ok) {
+      const err = await parseNormError(res, maxTokensOverride);
+      fail(
+        res.status >= 400 && res.status < 500 ? res.status : 502,
+        err.code,
+        err.message,
+        err.suggestedMaxTokens !== null
+          ? { suggestedMaxTokens: err.suggestedMaxTokens }
+          : undefined,
+      );
+    }
+
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.includes('text/event-stream')) {
+      return parseResponsesSse(res, options.model);
+    }
+
+    const rawText = await readBoundedText(res, MAX_NORM_RESPONSE_BYTES, () =>
+      fail(502, 'norm_response_too_large', 'Norm JSON response exceeded size limit'),
+    );
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = asRecord(JSON.parse(rawText));
+    } catch {
+      fail(502, 'norm_invalid_json', 'Norm returned malformed JSON response');
+    }
+    return finalizeResponsesPayload(json, '', false, options.model, 0, res.headers, true);
   };
-  if (typeof options.temperature === 'number') body.temperature = options.temperature;
-  if (typeof options.maxTokens === 'number') body.max_output_tokens = options.maxTokens;
-  if (options.jsonMode) {
-    body.text = { format: { type: 'json_object' } };
-  }
 
-  const res = await fetchWithTimeout(
-    fetcher,
-    `${cleanBaseUrl(baseUrl)}/v1/responses`,
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    },
-    RESPOND_TIMEOUT_MS,
-  );
+  let currentMaxTokens = options.maxTokens;
+  let accumulatedCostNanos = 0;
+  let escalatedUp = false;
+  let steppedDown = false;
 
-  if (!res.ok) {
-    const err = await parseNormError(res);
-    fail(res.status >= 400 && res.status < 500 ? res.status : 502, err.code, err.message);
-  }
+  while (true) {
+    try {
+      const result = await sendOnce(currentMaxTokens);
+      if (accumulatedCostNanos > 0) {
+        return { ...result, costNanos: result.costNanos + accumulatedCostNanos };
+      }
+      return result;
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
 
-  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-  if (contentType.includes('text/event-stream')) {
-    return parseResponsesSse(res, options.model);
-  }
+      // Adapt downward if a specific model enforces a lower max_output_tokens ceiling (HTTP 400)
+      if (err.status === 400 && !steppedDown && typeof currentMaxTokens === 'number') {
+        const errDetails = asRecord(err.details);
+        const lower =
+          typeof errDetails?.suggestedMaxTokens === 'number'
+            ? errDetails.suggestedMaxTokens
+            : resolveLowerMaxTokensFromError(err.message, currentMaxTokens);
+        if (lower !== null) {
+          steppedDown = true;
+          escalatedUp = true;
+          currentMaxTokens = lower;
+          continue;
+        }
+      }
 
-  const rawText = await readBoundedText(res, MAX_NORM_RESPONSE_BYTES, () =>
-    fail(502, 'norm_response_too_large', 'Norm JSON response exceeded size limit'),
-  );
-  let json: Record<string, unknown> | null = null;
-  try {
-    json = asRecord(JSON.parse(rawText));
-  } catch {
-    fail(502, 'norm_invalid_json', 'Norm returned malformed JSON response');
+      // Escalate upward once if reasoning/long output hit max_output_tokens
+      if (
+        (err.code === 'norm_max_output_tokens' || err.code === 'norm_reasoning_exhausted') &&
+        !escalatedUp &&
+        typeof currentMaxTokens === 'number' &&
+        currentMaxTokens < MAX_AUTO_OUTPUT_TOKENS
+      ) {
+        const details = asRecord(err.details);
+        const priorCost = typeof details?.costNanos === 'number' ? details.costNanos : 0;
+        accumulatedCostNanos += Math.max(0, priorCost);
+        escalatedUp = true;
+        currentMaxTokens = Math.min(MAX_AUTO_OUTPUT_TOKENS, Math.max(currentMaxTokens * 2, 16_384));
+        continue;
+      }
+
+      throw err;
+    }
   }
-  return finalizeResponsesPayload(json, '', false, options.model, 0, res.headers, true);
+}
+
+export function resolveLowerMaxTokensFromError(
+  message: string,
+  attemptedMax: number,
+): number | null {
+  if (!/max(?:_output|_completion)?_tokens|maxOutputTokens/i.test(message)) {
+    return null;
+  }
+  const patterns = [
+    /(?:<=|at most|maximum(?:\s+(?:is|of|allowed|value))?|exceeds?(?:\s+the)?(?:\s+model(?:'s)?)?(?:\s+maximum)?|limit(?:\s+of)?|up to|max(?:\s+is)?)\s*[:=]?\s*(\d{3,6})/i,
+    /\[\s*1\s*,\s*(\d{3,6})\s*\]/,
+    />\s*(\d{3,6})\b/,
+  ];
+  for (const re of patterns) {
+    const m = message.match(re);
+    if (m) {
+      const cap = Number(m[1]);
+      if (Number.isInteger(cap) && cap >= 1024 && cap < attemptedMax) {
+        return cap;
+      }
+    }
+  }
+  if (attemptedMax > 8192) return 8192;
+  if (attemptedMax > 4096) return 4096;
+  return null;
 }
 
 /** @deprecated Alias kept for internal readability; routes through `POST /v1/responses`. */
