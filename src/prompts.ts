@@ -1,4 +1,9 @@
-import { sanitizeHttpUrl, type DocumentStats, type ThinkerBlock, type ThinkerMarkupV2 } from './markup';
+import {
+  sanitizeHttpUrl,
+  type DocumentStats,
+  type ThinkerBlock,
+  type ThinkerMarkup,
+} from './markup';
 import { stripReasoningMarkup, type ChatMessage, type NormSearchSource } from './norm';
 
 export type ContentLanguage = 'zh' | 'en';
@@ -48,6 +53,9 @@ export interface DeductionBranch {
 }
 
 export interface DeductionPayload {
+  mode?: 'deduction' | 'induction';
+  sourceFactIds?: string[];
+  sourceFactPreviews?: string[];
   coreTension: string;
   framingNote: string;
   branches: DeductionBranch[];
@@ -80,14 +88,14 @@ export interface StructureAuditPayload {
 
 export const PLAIN_LANGUAGE_DISCIPLINE = [
   'LANGUAGE & STYLE DISCIPLINE (NON-NEGOTIABLE):',
-  '- Thinker serves logical proof, NEVER prose or essay embellishment.',
+  '- Thinker serves logical reasoning (induction & deduction), NEVER prose or essay embellishment.',
   '- Use the plainest, shortest, most direct words possible. Zero flowery metaphors, zero filler intros ("It is worth noting...", "In essence..."), zero rhetorical padding.',
   '- Prefer concrete nouns, explicit causal verbs, and falsifiable conditions.',
 ].join('\n');
 
 export const PLAIN_LANGUAGE_DISCIPLINE_ZH = [
   '语言与文风铁律（不可违背）：',
-  '- Thinker 只服务于逻辑论证与数学式证明，绝不写散文、绝不润色抒情。',
+  '- Thinker 只服务于逻辑思考（归纳与演绎），绝不写散文、绝不润色抒情。',
   '- 必须使用最朴素、最简洁、最直接的语言。严禁华丽辞藻、比喻堆砌与 AI 套话（如「值得注意的是」「本质上」「综上所述」「不可否认」）。',
   '- 每句话只表达一个清晰事实、因果关系或可证伪条件，能用 15 个字说清就绝不用 30 个字。',
 ].join('\n');
@@ -337,32 +345,34 @@ export function formatStyleCalibration(
 
 export function formatProofContext(
   title: string,
-  markup: ThinkerMarkupV2,
-  targetBlockId?: string,
+  markup: ThinkerMarkup,
+  targetBlockId?: string | string[],
   lang: ContentLanguage = 'en',
   subtitle?: string,
 ): string {
+  const targetSet = new Set(
+    Array.isArray(targetBlockId) ? targetBlockId : targetBlockId ? [targetBlockId] : [],
+  );
   const header =
     lang === 'zh'
-      ? `证明主题：${title || '（未命名）'}`
-      : `Proof Topic: ${title || '(Untitled)'}`;
+      ? `思考主题：${title || '（未命名）'}`
+      : `Reasoning Topic: ${title || '(Untitled)'}`;
   const lines: string[] = [header];
   const cleanSubtitle = subtitle?.trim();
   if (cleanSubtitle) {
     lines.push(
       lang === 'zh'
-        ? `核心前提 / 副标题：${cleanSubtitle}`
-        : `Core Premise / Subtitle: ${cleanSubtitle}`,
+        ? `讨论边界 / 前提：${cleanSubtitle}`
+        : `Scope / Premise: ${cleanSubtitle}`,
     );
   }
   for (const block of markup.blocks) {
     const indent = '  '.repeat(block.depth);
-    const marker =
-      block.id === targetBlockId
-        ? lang === 'zh'
-          ? ' >>> [当前锚定节点]'
-          : ' >>> [TARGET NODE]'
-        : '';
+    const marker = targetSet.has(block.id)
+      ? lang === 'zh'
+        ? ' >>> [当前选中]'
+        : ' >>> [SELECTED]'
+      : '';
     const originTag =
       block.origin === 'human' ? 'H' : block.origin === 'human_edited_ai' ? 'H~AI' : 'AI';
     lines.push(
@@ -375,7 +385,7 @@ export function formatProofContext(
 export function buildSearchPlanMessages(
   title: string,
   block: ThinkerBlock,
-  markup: ThinkerMarkupV2,
+  markup: ThinkerMarkup,
   userFocus: string,
   lang: ContentLanguage,
   subtitle?: string,
@@ -385,8 +395,8 @@ export function buildSearchPlanMessages(
       {
         role: 'system',
         content: [
-          '你是 Thinker 的联网检索词规划器。',
-          '针对锚定的逻辑节点，生成 2 到 3 条简短、精准的搜索查询词，用于同时查找佐证与反例/边界数据。',
+          '你是 Thinker 的联网事实检索规划器。',
+          '针对锚定的判断或问题，生成 2 到 3 条简短、精准的搜索查询词，用于同时查找支持事实与反例/边界数据。',
           '规则：',
           '1. 每条查询词必须短于 80 字符。',
           '2. 优先使用中文查询词（涉及英文产品/论文时可混用英文关键词）。',
@@ -408,8 +418,8 @@ export function buildSearchPlanMessages(
     {
       role: 'system',
       content: [
-        'You are an empirical verification planner for Thinker.',
-        'Given a target proof node (question/hypothesis/explanation/open), generate 2 to 3 concise search queries aimed at BOTH confirming AND falsifying it with primary data, statistics, or empirical studies.',
+        'You are an empirical fact-retrieval planner for Thinker.',
+        'Given a target atom (claim, fact, or question), generate 2 to 3 concise search queries aimed at BOTH confirming AND falsifying it with primary data, statistics, or empirical cases.',
         'Each query MUST be under 90 characters.',
         'Output ONLY strict JSON, with zero preamble: {"queries": ["query 1", "query 2"]}.',
       ].join('\n'),
@@ -429,7 +439,7 @@ export function buildResearchSynthesisMessages(options: {
   title: string;
   subtitle?: string;
   block: ThinkerBlock;
-  markup: ThinkerMarkupV2;
+  markup: ThinkerMarkup;
   userFocus: string;
   sources: NormSearchSource[];
   styleSamples: StyleSampleRecord[];
@@ -441,7 +451,7 @@ export function buildResearchSynthesisMessages(options: {
 
   if (options.lang === 'zh') {
     const sourcesText = !hasSources
-      ? '（未获取到实时搜索结果。严禁编造任何链接、数字或证据卡；evidenceCards 必须为空数组 []，confidence 必须为 "low"，candidateSnippet 必须为空字符串 ""，仅在 verdictSummary、blindSpots 与 followUpQuestions 中给出离线证伪思路与应查指标。）'
+      ? '（未获取到实时搜索结果。严禁编造任何链接、数字或事实卡片；evidenceCards 必须为空数组 []，confidence 必须为 "low"，candidateSnippet 必须为空字符串 ""，仅在 verdictSummary、blindSpots 与 followUpQuestions 中给出离线证伪思路与应查指标。）'
       : topSources
           .map(
             (s, idx) =>
@@ -453,15 +463,15 @@ export function buildResearchSynthesisMessages(options: {
       {
         role: 'system',
         content: [
-          '你是 Thinker 的联网求证核验器。用事实和数据直接检验论断，列出可供作者逐条深度阅读并多选入文的证据卡片，不迎合、不废话。',
+          '你是 Thinker 的联网事实核验器。用一手事实与数据检验作者的「判断」，输出可供作者深度阅读并多选采纳为「事实」节点的卡片，不迎合、不废话。',
           PLAIN_LANGUAGE_DISCIPLINE_ZH,
           '硬规则与篇幅上限：',
           '1. 全部字段必须使用简体中文（专有名词/引用原文除外）。',
           '2. evidenceCards 中的每个 sourceUrl 必须原样复制自下方「实时搜索来源」，严禁编造链接；若无任何实时搜索来源，evidenceCards 必须为 []，confidence 必须为 "low"，candidateSnippet 必须为 ""。',
           '3. verdictSummary 严格控制在 1–2 句短话（不超过 90 字），直接给核验结论（无联网来源时明确注明为离线分析）。',
-          '4. 有实时来源时，evidenceCards 输出 3–6 条（若来源少于 3 条则按实际来源数输出），尽量覆盖不同来源与维度（佐证、反例/证伪、适用边界），方便作者深度阅读后多选挑选；每条 headline ≤ 30 字、dataPoint ≤ 55 字、analysis 为 1–2 句精炼判读（≤ 85 字）、adoptText 为 1–2 句可直接采纳进文章的朴素证据陈述（≤ 95 字）。',
+          '4. 有实时来源时，evidenceCards 输出 3–6 条（若来源少于 3 条则按实际来源数输出），尽量覆盖不同来源与维度（支持事实、反例/证伪、适用边界）；每条 headline ≤ 30 字、dataPoint ≤ 55 字、analysis 为 1–2 句精炼判读（≤ 85 字）、adoptText 为 1–2 句可直接采纳为「事实」节点的朴素陈述（≤ 95 字）。',
           '5. blindSpots 最多 3 条、followUpQuestions 最多 2 条，每条 1 句短话。',
-          '6. 有实时来源时，candidateSnippet 为 1–2 句综合事实陈述（≤ 95 字），供作者整体快速采纳。',
+          '6. 有实时来源时，candidateSnippet 为 1–2 句综合事实陈述（≤ 95 字）。',
           styleBlock,
           '只输出严格 JSON：',
           '{"verdictSummary": string, "confidence": "high"|"medium"|"low", "evidenceCards": [{"verdict":"supports"|"challenges"|"nuances","headline":string,"dataPoint":string,"analysis":string,"adoptText":string,"sourceTitle":string,"sourceUrl":string}], "blindSpots": string[], "followUpQuestions": string[], "candidateSnippet": string}',
@@ -482,7 +492,7 @@ export function buildResearchSynthesisMessages(options: {
   }
 
   const sourcesText = !hasSources
-    ? '(No live web search results were returned. NEVER fabricate URLs, data, or evidence cards. Return evidenceCards: [], confidence: "low", candidateSnippet: "", and limit verdictSummary/blindSpots/followUpQuestions to offline falsification angles and what primary data should be checked.)'
+    ? '(No live web search results were returned. NEVER fabricate URLs, data, or fact cards. Return evidenceCards: [], confidence: "low", candidateSnippet: "", and limit verdictSummary/blindSpots/followUpQuestions to offline falsification angles and what primary facts should be checked.)'
     : topSources
         .map(
           (s, idx) =>
@@ -494,13 +504,13 @@ export function buildResearchSynthesisMessages(options: {
     {
       role: 'system',
       content: [
-        'You are Thinker’s empirical proof verifier. Pressure-test the claim with hard evidence and produce a pickable list of distinct, verifiable evidence cards for the author to inspect deeply and multi-select into the proof; never flatter.',
+        'You are Thinker’s empirical fact verifier. Pressure-test the Claim with primary facts and produce a pickable list of distinct, verifiable Fact cards for the author to inspect deeply and multi-select into the canvas; never flatter.',
         PLAIN_LANGUAGE_DISCIPLINE,
         'HARD RULES & LENGTH BUDGETS:',
         '1. Respond strictly in concise, plain English.',
         '2. Every sourceUrl in evidenceCards MUST be copied verbatim from PROVIDED LIVE WEB SOURCES. Never invent a URL. If no live sources are provided, evidenceCards MUST be [], confidence MUST be "low", and candidateSnippet MUST be "".',
         '3. verdictSummary: 1–2 short sentences MAX (<= 40 words). Direct verdict only (explicitly mark offline analysis if no live sources exist).',
-        '4. When live sources exist, evidenceCards: 3–6 distinct items (or as many as distinct live sources allow), spanning supporting data, counterexamples, and boundary conditions. Per card: headline <= 14 words, dataPoint <= 24 words, analysis = 1–2 tight sentences (<= 38 words), adoptText = 1–2 plain factual sentences ready to adopt directly as an Evidence node (<= 42 words).',
+        '4. When live sources exist, evidenceCards: 3–6 distinct items (or as many as distinct live sources allow), spanning supporting facts, counterexamples, and boundary conditions. Per card: headline <= 14 words, dataPoint <= 24 words, analysis = 1–2 tight sentences (<= 38 words), adoptText = 1–2 plain factual sentences ready to adopt directly as a Fact node (<= 42 words).',
         '5. blindSpots: max 3 short bullets; followUpQuestions: max 2 short questions.',
         '6. When live sources exist, candidateSnippet: 1–2 plain factual summary sentences (<= 42 words).',
         styleBlock,
@@ -581,18 +591,18 @@ export function buildDeductionMessages(options: {
   title: string;
   subtitle?: string;
   block: ThinkerBlock;
-  markup: ThinkerMarkupV2;
+  markup: ThinkerMarkup;
   userPrompt: string;
   styleSamples: StyleSampleRecord[];
   lang: ContentLanguage;
 }): ChatMessage[] {
   const styleBlock = formatStyleCalibration(options.styleSamples, options.lang);
-  const isQuestionLike = options.block.kind === 'question' || options.block.kind === 'open';
+  const isQuestion = options.block.kind === 'question';
 
   if (options.lang === 'zh') {
-    const taskLead = isQuestionLike
-      ? '你是 Thinker 的正交猜想生成器。围绕作者提出的「问题」，从彼此正交、独立的不同解释维度快速生成 3–4 个可供作者判断并多选采纳的候选「猜想」（A/B/C/D）。'
-      : '你是 Thinker 的严谨逻辑推演引擎。针对当前锚定节点，从 3–4 个彼此正交或互斥的维度展开可供作者多选采纳的候选猜想与拆解路径。';
+    const taskLead = isQuestion
+      ? '你是 Thinker 的正交判断生成器（自上而下演绎）。围绕作者提出的「问题」，从彼此正交、独立的不同解释维度生成 3–4 个可供作者判断并多选采纳的候选「判断」（A/B/C/D）。'
+      : '你是 Thinker 的严谨演绎引擎。针对当前锚定节点，从 3–4 个彼此正交或互斥的维度推演出可供作者多选采纳的子「判断」与机制解释。';
 
     return [
       {
@@ -603,9 +613,9 @@ export function buildDeductionMessages(options: {
           '硬规则与篇幅上限：',
           '1. 全部字段必须使用简洁朴素的简体中文。',
           '2. coreTension 与 framingNote 各限 1 句短话（≤ 60 字），点明问题的核心张力与划分正交维度的标准。',
-          '3. 输出 3–4 个真正正交或互斥的分支（branches），每条必须标注简短的 axis（正交维度标签，≤ 12 字，如「激励结构」「技术瓶颈」「制度约束」「认知成本」），绝不同义反复。',
-          '4. 每个分支保持极简且可直接判断：title ≤ 20 字、hypothesis 1 句核心猜想（≤ 75 字）、reasoningChain 2–3 条短步（每步 ≤ 45 字）、assumptions 1–2 条、blindSpot 1 句、falsificationTest 1 句、candidateSnippet 1–2 句可直接采纳进正文作为「猜想」节点的朴素表述（≤ 90 字）。',
-          '5. missingVariables 最多 3 条（每条 1 句）。',
+          '3. 输出 3–4 个真正正交或互斥的候选判断（branches），每条必须标注简短的 axis（正交维度标签，≤ 12 字，如「激励结构」「技术瓶颈」「制度约束」「认知成本」），绝不同义反复。',
+          '4. 每个分支保持极简且可直接判断：title ≤ 20 字、hypothesis 1 句核心判断（≤ 75 字）、reasoningChain 2–3 条短步（每步 ≤ 45 字）、assumptions 1–2 条、blindSpot 1 句、falsificationTest 1 句、candidateSnippet 1–2 句可直接采纳进正文作为「判断」节点的朴素表述（≤ 90 字）。',
+          '5. missingVariables 最多 3 条（每条 1 句，作为尚待查清的问题）。',
           styleBlock,
           '只输出严格 JSON：',
           '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "axis": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
@@ -619,16 +629,16 @@ export function buildDeductionMessages(options: {
           formatProofContext(options.title, options.markup, options.block.id, 'zh', options.subtitle),
           `\n当前锚定节点（${options.block.kind}）：\n${options.block.text}`,
           options.userPrompt.trim()
-            ? `\n作者指定的正交维度或约束：${options.userPrompt.trim()}`
-            : '\n请生成 3–4 个彼此正交、可供判断与多选采纳的候选猜想（A/B/C/D）。',
+            ? `\n作者指定的切入维度或约束：${options.userPrompt.trim()}`
+            : '\n请生成 3–4 个彼此正交、可供判断与多选采纳的候选「判断」（A/B/C/D）。',
         ].join('\n'),
       },
     ];
   }
 
-  const taskLead = isQuestionLike
-    ? 'You are Thinker’s orthogonal hypothesis generator. Given the author’s Question, derive 3–4 genuinely orthogonal candidate Hypotheses (A/B/C/D) across independent explanatory axes so the author can evaluate and multi-select which ones to adopt into the proof.'
-    : 'You are Thinker’s rigorous logical deduction engine. Treat the author’s node like a theorem and derive 3–4 truly orthogonal or mutually exclusive candidate paths for the author to evaluate and multi-select.';
+  const taskLead = isQuestion
+    ? 'You are Thinker’s orthogonal claim generator (top-down deduction). Given the author’s Question, derive 3–4 genuinely orthogonal candidate Claims (A/B/C/D) across independent explanatory axes so the author can evaluate and multi-select which ones to adopt.'
+    : 'You are Thinker’s rigorous deductive reasoning engine. Treat the author’s node like a theorem and derive 3–4 truly orthogonal or mutually exclusive candidate Claims for the author to evaluate and multi-select.';
 
   return [
     {
@@ -640,8 +650,8 @@ export function buildDeductionMessages(options: {
         '1. Respond strictly in concise, plain English.',
         '2. coreTension & framingNote: 1 crisp sentence each (<= 25 words), stating the central tension and the orthogonal partition rule.',
         '3. Produce 3–4 truly orthogonal or mutually exclusive branches—never cosmetic rewordings. Every branch MUST include a short `axis` label (<= 4 words, e.g., "Incentive Structure", "Technical Bottleneck", "Demand Elasticity").',
-        '4. Keep every branch sharp and selectable: title <= 8 words, hypothesis <= 28 words, reasoningChain = 2–3 short steps (<= 18 words each), assumptions = 1–2 items, blindSpot = 1 sentence, falsificationTest = 1 sentence, candidateSnippet = 1–2 plain sentences ready to adopt as a Hypothesis node (<= 38 words).',
-        '5. missingVariables: max 3 crisp items.',
+        '4. Keep every branch sharp and selectable: title <= 8 words, hypothesis <= 28 words, reasoningChain = 2–3 short steps (<= 18 words each), assumptions = 1–2 items, blindSpot = 1 sentence, falsificationTest = 1 sentence, candidateSnippet = 1–2 plain sentences ready to adopt as a Claim node (<= 38 words).',
+        '5. missingVariables: max 3 crisp questions/variables still unresolved.',
         styleBlock,
         'Output ONLY strict JSON:',
         '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "axis": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
@@ -656,7 +666,91 @@ export function buildDeductionMessages(options: {
         `\nTARGET NODE (${options.block.kind}):\n${options.block.text}`,
         options.userPrompt.trim()
           ? `\nAuthor’s deduction constraint: ${options.userPrompt.trim()}`
-          : '\nDerive 3–4 orthogonal candidate hypotheses (A/B/C/D) the author can judge and multi-select.',
+          : '\nDerive 3–4 orthogonal candidate Claims (A/B/C/D) the author can judge and multi-select.',
+      ].join('\n'),
+    },
+  ];
+}
+
+export function buildInductionMessages(options: {
+  title: string;
+  subtitle?: string;
+  selectedBlocks: ThinkerBlock[];
+  markup: ThinkerMarkup;
+  userPrompt: string;
+  styleSamples: StyleSampleRecord[];
+  lang: ContentLanguage;
+}): ChatMessage[] {
+  const styleBlock = formatStyleCalibration(options.styleSamples, options.lang);
+  const selectedIds = options.selectedBlocks.map((b) => b.id);
+  const factsList = options.selectedBlocks
+    .map((b, idx) =>
+      options.lang === 'zh'
+        ? `[事实 ${idx + 1} | ${b.id}] ${b.text.trim()}`
+        : `[Fact ${idx + 1} | ${b.id}] ${b.text.trim()}`,
+    )
+    .join('\n');
+
+  if (options.lang === 'zh') {
+    return [
+      {
+        role: 'system',
+        content: [
+          '你是 Thinker 的自下而上归纳引擎。作者勾选了多条零散「事实」，请你只从这些已给出的事实出发，提炼 2–4 个可被证伪的候选「判断」（规律、共性、结构性机制或反常界定），同时诚实指出样本局限与盲区。',
+          PLAIN_LANGUAGE_DISCIPLINE_ZH,
+          '归纳铁律：',
+          '1. 严禁脱离给定事实凭空拔高或强行总结鸡汤；若这批事实之间存在反常或不足以推出普适规律，必须把适用边界写进判断里。',
+          '2. 全部字段必须使用简洁朴素的简体中文。',
+          '3. coreTension（≤ 60 字）：一句话概括这组事实共同指向的核心现象或反常；framingNote（≤ 60 字）：说明本次归纳切入角度与样本量限制。',
+          '4. 输出 2–4 个有区分度的候选归纳判断（branches）：axis 为归纳维度标签（≤ 12 字，如「共性机制」「触发条件」「反常边界」「成本结构」）；title ≤ 20 字；hypothesis 为 1 句可证伪归纳判断（≤ 75 字）；reasoningChain 明确说明哪些 `[事实 k]` 如何共同指向该判断（2–3 步）；assumptions 列出外推成立的隐含前提；blindSpot 指出样本选择偏差或缺失对照组；falsificationTest 指出找到哪类反例事实就能推翻它；candidateSnippet 为 1–2 句可直接采纳为「判断」节点的朴素表述（≤ 90 字）。',
+          '5. missingVariables 最多 3 条：下一步最值得补充收集的反例或对照问题。',
+          styleBlock,
+          '只输出严格 JSON：',
+          '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "axis": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      },
+      {
+        role: 'user',
+        content: [
+          formatProofContext(options.title, options.markup, selectedIds, 'zh', options.subtitle),
+          `\n已勾选的 ${options.selectedBlocks.length} 条事实样本：\n${factsList}`,
+          options.userPrompt.trim()
+            ? `\n作者指定的归纳聚焦方向：${options.userPrompt.trim()}`
+            : '\n请从上述事实自下而上归纳出 2–4 个朴素、可证伪的候选「判断」，并标出样本盲区与反例检验方法。',
+        ].join('\n'),
+      },
+    ];
+  }
+
+  return [
+    {
+      role: 'system',
+      content: [
+        'You are Thinker’s bottom-up induction engine. The author selected multiple raw Facts. Stay grounded strictly in these Facts to distill 2–4 falsifiable candidate Claims (shared patterns, underlying mechanisms, or boundary conditions) while honestly flagging sample bias and blind spots.',
+        PLAIN_LANGUAGE_DISCIPLINE,
+        'INDUCTION DISCIPLINE:',
+        '1. Never over-generalize beyond the given Facts. If the facts conflict or only support a narrow rule, state the exact boundary condition in the Claim.',
+        '2. Respond strictly in concise, plain English.',
+        '3. coreTension (<= 25 words): one crisp sentence capturing the shared signal or anomaly across these Facts. framingNote (<= 25 words): the inductive lens and sample-size caveat.',
+        '4. Produce 2–4 distinct candidate Claims (`branches`): `axis` <= 4 words (e.g., "Shared Mechanism", "Trigger Condition", "Anomaly Boundary"), `title` <= 8 words, `hypothesis` <= 28 words (the core induced Claim), `reasoningChain` = 2–3 short steps referencing `[Fact k]`, `assumptions` = 1–2 extrapolation premises, `blindSpot` = sample/selection bias caveat, `falsificationTest` = concrete counterexample fact that would refute this Claim, `candidateSnippet` = 1–2 plain sentences ready to adopt as a Claim node (<= 38 words).',
+        '5. missingVariables: max 3 sharp follow-up Questions / missing control samples to check next.',
+        styleBlock,
+        'Output ONLY strict JSON:',
+        '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "axis": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    },
+    {
+      role: 'user',
+      content: [
+        formatProofContext(options.title, options.markup, selectedIds, 'en', options.subtitle),
+        `\nSELECTED FACTS (${options.selectedBlocks.length}):\n${factsList}`,
+        options.userPrompt.trim()
+          ? `\nAuthor’s induction focus: ${options.userPrompt.trim()}`
+          : '\nInduce 2–4 plain, falsifiable candidate Claims bottom-up from these Facts, with sample blind spots and counterexample tests.',
       ].join('\n'),
     },
   ];
@@ -666,7 +760,7 @@ export function buildDialogueMessages(options: {
   title: string;
   subtitle?: string;
   block: ThinkerBlock;
-  markup: ThinkerMarkupV2;
+  markup: ThinkerMarkup;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   userMessage: string;
   styleSamples: StyleSampleRecord[];
@@ -680,13 +774,13 @@ export function buildDialogueMessages(options: {
           {
             role: 'system',
             content: [
-              '你是 Thinker 的证明陪练，只围绕当前锚定节点直接拆解前提漏洞、隐含跳跃与概念模糊。',
+              '你是 Thinker 的思考陪练，只围绕当前锚定节点直接拆解前提漏洞、事实缺口与概念模糊。',
               PLAIN_LANGUAGE_DISCIPLINE_ZH,
               '硬规则与篇幅上限：',
               '1. 必须使用朴素简洁的简体中文回复。',
               '2. reply 严格控制在 2–4 句短话（不超过 160 字），直击核心，不铺垫不客套。',
-              '3. sharpQuestion 提出 1 句尖锐具体的反问（≤ 50 字）。',
-              '4. candidateSnippet 仅在讨论出可直接入文的 1–2 句朴素命题时填写（≤ 90 字），否则填 null。',
+              '3. sharpQuestion 提出 1 句尖锐具体的反问（≤ 50 字），作者可一键留作「问题」节点。',
+              '4. candidateSnippet 仅在讨论出可直接入文作为「判断」的 1–2 句朴素表述时填写（≤ 90 字），否则填 null。',
               '只输出严格 JSON：{"reply": string, "candidateSnippet": string | null, "sharpQuestion": string}',
               styleBlock,
             ]
@@ -705,13 +799,13 @@ export function buildDialogueMessages(options: {
           {
             role: 'system',
             content: [
-              'You are Thinker’s proof sparring partner, anchored to one logical node.',
+              'You are Thinker’s reasoning sparring partner, anchored to one atom (Fact, Claim, or Question).',
               PLAIN_LANGUAGE_DISCIPLINE,
               'HARD RULES & LENGTH BUDGETS:',
               '1. Respond strictly in concise, plain English.',
-              '2. Attack weak premises, hidden leaps, and ambiguous definitions directly.',
-              '3. reply: 2–4 short sentences MAX (<= 80 words). sharpQuestion: 1 crisp question.',
-              '4. Only set candidateSnippet (1–2 plain sentences) when a concrete proof step emerged; otherwise null.',
+              '2. Attack weak premises, missing facts, and ambiguous definitions directly.',
+              '3. reply: 2–4 short sentences MAX (<= 80 words). sharpQuestion: 1 crisp counter-question.',
+              '4. Only set candidateSnippet (1–2 plain sentences ready as a Claim) when a concrete insight emerged; otherwise null.',
               'Output ONLY strict JSON: {"reply": string, "candidateSnippet": string | null, "sharpQuestion": string}.',
               styleBlock,
             ]
@@ -737,7 +831,7 @@ export function buildDialogueMessages(options: {
 export function buildStructureAuditMessages(options: {
   title: string;
   subtitle?: string;
-  markup: ThinkerMarkupV2;
+  markup: ThinkerMarkup;
   stats: DocumentStats;
   lang: ContentLanguage;
 }): ChatMessage[] {
@@ -757,12 +851,12 @@ export function buildStructureAuditMessages(options: {
       {
         role: 'system',
         content: [
-          '你是 Thinker 的证明裁判，只审视整篇文稿的逻辑完整性，绝不代写正文。',
+          '你是 Thinker 的逻辑体检裁判，只审视整篇文稿中「事实 / 判断 / 问题」三类原子的逻辑闭环，绝不代写正文。',
           PLAIN_LANGUAGE_DISCIPLINE_ZH,
           '检查三个精确维度（每类最多列 4 条最关键问题，每条 issue 和 suggestion 各限 1 句短话）：',
-          '  1. argumentSplits：问题/猜想/拆解分叉后未收敛，或未回答的问题未诚实转成「开放」节点。',
-          '  2. balanceIssues：篇幅失衡（铺垫过重、核心分支缺少解释或证据）。',
-          '  3. unsupportedClaims：缺少事实证据或因果机制的猜想/解释。',
+          '  1. argumentSplits：提出的问题未得到回应、或判断分叉后未收敛、或该诚实留作尾部未解问题的地方强行圆场。',
+          '  2. balanceIssues：事实与判断严重失衡（例如只有一堆零散事实却未归纳出判断，或全是空洞判断而无一手事实）。',
+          '  3. unsupportedClaims：前后均缺少事实支撑、或存在明显外推跳跃的判断。',
           'overallSummary 限 1–2 句短话（≤ 90 字），nextActions 最多 3 条。必须引用准确 blockId，全部使用简体中文。',
           '只输出严格 JSON：',
           '{"overallSummary": string, "thesisClarity": "sharp"|"mixed"|"diffuse", "argumentSplits": [{"blockId":string,"section":string,"severity":"high"|"medium"|"low","issue":string,"suggestion":string}], "balanceIssues": [...], "unsupportedClaims": [...], "nextActions": string[]}',
@@ -772,7 +866,7 @@ export function buildStructureAuditMessages(options: {
         role: 'user',
         content: [
           formatProofContext(options.title, options.markup, undefined, 'zh', options.subtitle),
-          `\n节点统计（${kindSummary}；共 ${options.stats.totalChars} 字；无证据支撑的猜想：${options.stats.unsupportedHypothesisIds.join(', ') || '无'}）`,
+          `\n三原子统计（${kindSummary}；共 ${options.stats.totalChars} 字；无事实支撑的判断：${options.stats.unsupportedClaimIds.join(', ') || '无'}）`,
           `\n主干占比：\n${branchReport}`,
         ].join('\n'),
       },
@@ -783,12 +877,12 @@ export function buildStructureAuditMessages(options: {
     {
       role: 'system',
       content: [
-        'You are Thinker’s proof referee auditing the logical integrity of an argument.',
+        'You are Thinker’s reasoning referee auditing the logical integrity of a Fact / Claim / Question draft.',
         PLAIN_LANGUAGE_DISCIPLINE,
         'Check three exact failure modes (max 4 sharpest issues per category; 1 short sentence for issue and suggestion):',
-        '  1. argumentSplits: Where a Question, Hypothesis, or Breakdown forks into branches that never converge, or leaves an unanswered Question that should be explicitly turned into an Open node.',
-        '  2. balanceIssues: Where proof effort is lopsided (too much setup, too little explanation/evidence on core branches).',
-        '  3. unsupportedClaims: Specific Hypotheses or Explanations lacking empirical Evidence or mechanism.',
+        '  1. argumentSplits: Where a Question goes unanswered without remaining an explicit open Question, or forked Claims never converge.',
+        '  2. balanceIssues: Where Facts and Claims are lopsided (e.g., raw Facts never induced into Claims, or abstract Claims with no concrete Facts).',
+        '  3. unsupportedClaims: Specific Claims lacking grounding Facts (neither preceded by inductive Facts nor followed by deductive Facts) or making unjustified leaps.',
         'overallSummary: 1–2 short sentences (<= 40 words). nextActions: max 3 short bullets. Reference exact blockIds. Never rewrite the essay. Respond strictly in English.',
         'Output ONLY strict JSON:',
         '{"overallSummary": string, "thesisClarity": "sharp"|"mixed"|"diffuse", "argumentSplits": [{"blockId":string,"section":string,"severity":"high"|"medium"|"low","issue":string,"suggestion":string}], "balanceIssues": [...], "unsupportedClaims": [...], "nextActions": string[]}',
@@ -798,7 +892,7 @@ export function buildStructureAuditMessages(options: {
       role: 'user',
       content: [
         formatProofContext(options.title, options.markup, undefined, 'en', options.subtitle),
-        `\nNODE INVENTORY (${kindSummary}; total ${options.stats.totalChars} chars; hypotheses without local evidence: ${options.stats.unsupportedHypothesisIds.join(', ') || 'none'})`,
+        `\nATOM INVENTORY (${kindSummary}; total ${options.stats.totalChars} chars; claims without local facts: ${options.stats.unsupportedClaimIds.join(', ') || 'none'})`,
         `\nBRANCH WEIGHTS:\n${branchReport}`,
       ].join('\n'),
     },

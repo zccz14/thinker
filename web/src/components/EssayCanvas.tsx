@@ -3,21 +3,21 @@ import {
   ArrowDown,
   ArrowUp,
   BookOpen,
-  CircleDashed,
+  Check,
   Compass,
-  Equal,
   ExternalLink,
   FileCheck2,
   GitBranch,
-  GitFork,
   Globe,
   HelpCircle,
   IndentDecrease,
   IndentIncrease,
+  Layers,
   Lightbulb,
   Plus,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useI18n, type DictKey } from '../lib/i18n';
 import {
@@ -95,35 +95,23 @@ function AutoResizeTextarea({
 
 function kindIcon(kind: BlockKind) {
   switch (kind) {
+    case 'fact':
+      return <FileCheck2 className="h-3 w-3" />;
+    case 'claim':
+      return <Lightbulb className="h-3 w-3" />;
     case 'question':
       return <HelpCircle className="h-3 w-3" />;
-    case 'hypothesis':
-      return <Lightbulb className="h-3 w-3" />;
-    case 'breakdown':
-      return <GitFork className="h-3 w-3" />;
-    case 'explanation':
-      return <Equal className="h-3 w-3" />;
-    case 'evidence':
-      return <FileCheck2 className="h-3 w-3" />;
-    case 'open':
-      return <CircleDashed className="h-3 w-3" />;
   }
 }
 
 function kindBadgeStyle(kind: BlockKind): string {
   switch (kind) {
+    case 'fact':
+      return 'bg-[var(--secondary)] text-[var(--foreground)] border-[var(--border)]';
+    case 'claim':
+      return 'bg-transparent text-[var(--foreground)] border-zinc-400 dark:border-zinc-600 font-medium';
     case 'question':
       return 'bg-[var(--primary)] text-[var(--primary-foreground)] border-transparent';
-    case 'hypothesis':
-      return 'bg-[var(--secondary)] text-[var(--foreground)] border-[var(--border)] font-semibold';
-    case 'breakdown':
-      return 'bg-transparent text-[var(--foreground)] border-[var(--border)]';
-    case 'explanation':
-      return 'bg-transparent text-[var(--muted-foreground)] border-transparent';
-    case 'evidence':
-      return 'bg-[var(--secondary)]/80 text-[var(--foreground)] border-[var(--border)]';
-    case 'open':
-      return 'bg-transparent text-[var(--foreground)] border-dashed border-zinc-400 dark:border-zinc-500';
   }
 }
 
@@ -132,12 +120,16 @@ export function EssayCanvas({
   subtitle,
   blocks,
   focusedBlockId,
+  selectedFactIds,
   highlightedBlockIds,
   scrollTargetBlockId,
   workbenchCountByBlock,
   onChangeTitle,
   onChangeSubtitle,
   onFocusBlock,
+  onToggleSelectFact,
+  onClearSelectedFacts,
+  onSummonInduction,
   onUpdateBlockText,
   onUpdateBlockKind,
   onUpdateBlockDepth,
@@ -150,12 +142,16 @@ export function EssayCanvas({
   subtitle: string;
   blocks: ThinkerBlock[];
   focusedBlockId: string | null;
+  selectedFactIds: Set<string>;
   highlightedBlockIds: Set<string>;
   scrollTargetBlockId: string | null;
   workbenchCountByBlock: Map<string, number>;
   onChangeTitle: (val: string) => void;
   onChangeSubtitle: (val: string) => void;
   onFocusBlock: (blockId: string) => void;
+  onToggleSelectFact: (blockId: string) => void;
+  onClearSelectedFacts: () => void;
+  onSummonInduction: (autoRun: boolean) => void;
   onUpdateBlockText: (blockId: string, text: string) => void;
   onUpdateBlockKind: (blockId: string, kind: BlockKind) => void;
   onUpdateBlockDepth: (blockId: string, depth: BlockDepth) => void;
@@ -198,12 +194,9 @@ export function EssayCanvas({
 
   function handleSmartTextChange(block: ThinkerBlock, nextVal: string) {
     const triggers: Array<[string[], BlockKind]> = [
+      [['@ '], 'fact'],
+      [['! ', '！ '], 'claim'],
       [['? ', '？ '], 'question'],
-      [['! ', '！ '], 'hypothesis'],
-      [['/ '], 'breakdown'],
-      [['= '], 'explanation'],
-      [['@ '], 'evidence'],
-      [['~ '], 'open'],
     ];
     for (const [prefixes, targetKind] of triggers) {
       for (const prefix of prefixes) {
@@ -236,12 +229,7 @@ export function EssayCanvas({
 
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      const nextKind: BlockKind =
-        block.kind === 'question'
-          ? 'hypothesis'
-          : block.kind === 'hypothesis'
-            ? 'explanation'
-            : 'explanation';
+      const nextKind: BlockKind = block.kind === 'fact' ? 'fact' : 'claim';
       const newId = onInsertBlockBelow(block.id, nextKind, block.depth);
       setPendingFocusId(newId);
       return;
@@ -290,26 +278,23 @@ export function EssayCanvas({
     switch (kind) {
       case 'question':
         return 'text-[17px] font-semibold leading-[1.7] tracking-[-0.01em]';
-      case 'hypothesis':
+      case 'claim':
         return 'text-[16px] font-medium leading-[1.75]';
-      case 'breakdown':
-        return 'text-[15.5px] font-medium leading-[1.75] text-[var(--foreground)]/95';
-      case 'evidence':
-        return 'text-[15px] leading-[1.75] text-[var(--foreground)]/90';
-      case 'open':
-        return 'text-[15.5px] leading-[1.75] text-[var(--muted-foreground)]';
-      case 'explanation':
+      case 'fact':
       default:
-        return 'text-[15.5px] leading-[1.8]';
+        return 'text-[15px] leading-[1.78] text-[var(--foreground)]/90';
     }
   }
 
   const depthMargin = (depth: BlockDepth) =>
     depth === 2 ? 'ml-8 sm:ml-12' : depth === 1 ? 'ml-4 sm:ml-6' : 'ml-0';
 
+  const selectedCount = selectedFactIds.size;
+  const inSelectionMode = selectedCount > 0;
+
   return (
     <div className="mx-auto w-full max-w-[760px] px-5 pb-32 pt-9 sm:px-10 sm:pt-12">
-      {/* Proof Topic & Boundary */}
+      {/* Topic & Scope */}
       <div className="mb-8 space-y-2 border-b border-[var(--border)] pb-6">
         <AutoResizeTextarea
           value={title}
@@ -337,28 +322,23 @@ export function EssayCanvas({
         )}
       </div>
 
-      {/* Proof Steps Chain */}
+      {/* Three-Atom Thinking Stream */}
       <div className="space-y-3">
         {blocks.map((block, index) => {
           const isFocused = focusedBlockId === block.id;
           const isHighlighted = highlightedBlockIds.has(block.id);
+          const isFact = block.kind === 'fact';
+          const isSelectedFact = isFact && selectedFactIds.has(block.id);
           const wbCount = workbenchCountByBlock.get(block.id) ?? 0;
-          const isQuestionLike = block.kind === 'question' || block.kind === 'open';
-          const isVerifiable =
-            block.kind === 'hypothesis' ||
-            block.kind === 'breakdown' ||
-            block.kind === 'explanation';
 
           const provenanceRail =
             block.origin === 'ai_adopted'
               ? 'border-l-2 border-dashed border-zinc-500 dark:border-zinc-400 pl-3.5 bg-zinc-500/[0.04]'
               : block.origin === 'human_edited_ai'
                 ? 'border-l-2 border-zinc-300 dark:border-zinc-700 pl-3.5'
-                : block.kind === 'open'
-                  ? 'rounded-lg border border-dashed border-zinc-300 dark:border-zinc-700 px-3.5 py-2.5'
-                  : block.depth > 0
-                    ? 'border-l border-[var(--border)] pl-3.5'
-                    : 'pl-1';
+                : block.depth > 0
+                  ? 'border-l border-[var(--border)] pl-3.5'
+                  : 'pl-1';
 
           return (
             <div
@@ -369,13 +349,15 @@ export function EssayCanvas({
               }}
               onClick={() => onFocusBlock(block.id)}
               className={cn(
-                'group relative rounded-r-md py-1.5 transition-colors',
+                'group relative rounded-md py-1.5 pr-2 transition-colors',
                 depthMargin(block.depth),
                 provenanceRail,
+                isSelectedFact &&
+                  'bg-[var(--secondary)]/60 ring-1 ring-[var(--foreground)]/40 pl-3',
                 isHighlighted && 'animate-block-highlight',
               )}
             >
-              {/* Logical Component Tag + Visible Provenance + Node-Aware Quiet Controls */}
+              {/* Atom Tag + Fact Induction Checkbox + Provenance + Node-Aware Controls */}
               <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span
@@ -387,6 +369,30 @@ export function EssayCanvas({
                     {kindIcon(block.kind)}
                     {t(`kind_${block.kind}` as DictKey)}
                   </span>
+
+                  {isFact && (
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isSelectedFact}
+                      aria-label={t('selectFactForInduction')}
+                      title={t('selectFactForInduction')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleSelectFact(block.id);
+                      }}
+                      className={cn(
+                        'inline-flex h-4 w-4 items-center justify-center rounded border transition-all cursor-pointer',
+                        isSelectedFact
+                          ? 'border-[var(--foreground)] bg-[var(--foreground)] text-[var(--background)] opacity-100'
+                          : inSelectionMode || isFocused
+                            ? 'border-zinc-400 bg-transparent opacity-100 hover:border-[var(--foreground)] dark:border-zinc-600'
+                            : 'border-zinc-400 bg-transparent opacity-0 group-hover:opacity-100 hover:border-[var(--foreground)] dark:border-zinc-600',
+                      )}
+                    >
+                      {isSelectedFact && <Check className="h-3 w-3 stroke-[2.5]" />}
+                    </button>
+                  )}
 
                   {block.origin === 'ai_adopted' && (
                     <button
@@ -437,11 +443,10 @@ export function EssayCanvas({
                 <div
                   className={cn(
                     'flex items-center gap-0.5 transition-opacity',
-                    isFocused ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                    isFocused || isSelectedFact ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
                   )}
                 >
-                  {/* Node-Aware Primary Proof Action */}
-                  {isQuestionLike && (
+                  {block.kind === 'question' && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -453,10 +458,10 @@ export function EssayCanvas({
                       className="mr-0.5 inline-flex h-6 items-center gap-1 rounded border border-[var(--border)] bg-[var(--background)] px-2 text-[11px] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] cursor-pointer"
                     >
                       <GitBranch className="h-3 w-3" />
-                      <span>{t('generateHypotheses')}</span>
+                      <span>{t('generateClaims')}</span>
                     </button>
                   )}
-                  {isVerifiable && (
+                  {block.kind === 'claim' && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -468,26 +473,33 @@ export function EssayCanvas({
                       className="mr-0.5 inline-flex h-6 items-center gap-1 rounded border border-[var(--border)] bg-[var(--background)] px-2 text-[11px] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] cursor-pointer"
                     >
                       <Globe className="h-3 w-3" />
-                      <span>{t('verifyEvidence')}</span>
+                      <span>{t('verifyClaim')}</span>
                     </button>
                   )}
-                  {!isQuestionLike && !isVerifiable && (
+                  {isFact && (
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onFocusBlock(block.id);
-                        onSummonWorkbench(block.id);
+                        onToggleSelectFact(block.id);
                       }}
-                      title={`${t('openWorkbench')} (⌘K)`}
-                      className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
+                      className={cn(
+                        'mr-0.5 inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors cursor-pointer',
+                        isSelectedFact
+                          ? 'border-[var(--foreground)] bg-[var(--primary)] text-[var(--primary-foreground)]'
+                          : 'border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] hover:bg-[var(--accent)]',
+                      )}
                     >
-                      <Compass className="h-3 w-3" />
-                      <span className="hidden font-mono text-[10px] sm:inline">⌘K</span>
+                      <Layers className="h-3 w-3" />
+                      <span>
+                        {isSelectedFact
+                          ? t('selectedFactForInduction')
+                          : t('selectFactForInduction')}
+                      </span>
                     </button>
                   )}
 
-                  <div className="w-[78px]" onClick={(e) => e.stopPropagation()}>
+                  <div className="w-[70px]" onClick={(e) => e.stopPropagation()}>
                     <Select
                       value={block.kind}
                       onValueChange={(val) => onUpdateBlockKind(block.id, val as BlockKind)}
@@ -547,7 +559,11 @@ export function EssayCanvas({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      const newId = onInsertBlockBelow(block.id, 'explanation', block.depth);
+                      const newId = onInsertBlockBelow(
+                        block.id,
+                        block.kind === 'fact' ? 'fact' : 'claim',
+                        block.depth,
+                      );
                       setPendingFocusId(newId);
                     }}
                     title={t('addBlockBelow')}
@@ -573,7 +589,7 @@ export function EssayCanvas({
                 </div>
               </div>
 
-              {/* Plain Logical Statement Input */}
+              {/* Plain Atom Input */}
               <AutoResizeTextarea
                 textareaRef={(el) => {
                   if (el) blockRefs.current.set(block.id, el);
@@ -588,7 +604,7 @@ export function EssayCanvas({
                 className={blockTypography(block.kind)}
               />
 
-              {/* Grounded Citations attached to Evidence nodes */}
+              {/* Grounded Citations attached to Fact nodes */}
               {block.aiSource?.sources && block.aiSource.sources.length > 0 && (
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
                   {block.aiSource.sources.map((src, i) => {
@@ -624,8 +640,8 @@ export function EssayCanvas({
         })}
       </div>
 
-      {/* Quick Insert Bar for all 6 Logical Primitives */}
-      <div className="mt-8 flex flex-wrap items-center gap-1.5 border-t border-[var(--border)] pt-4">
+      {/* Quick Insert Bar for the 3 Universal Atoms */}
+      <div className="mt-8 flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-4">
         {BLOCK_KINDS.map((kind) => (
           <Button
             key={kind}
@@ -635,8 +651,7 @@ export function EssayCanvas({
             onClick={() => {
               const last = blocks[blocks.length - 1];
               if (!last) return;
-              const defaultDepth: BlockDepth =
-                kind === 'question' || kind === 'hypothesis' || kind === 'open' ? 0 : last.depth;
+              const defaultDepth: BlockDepth = kind === 'question' ? 0 : last.depth;
               const newId = onInsertBlockBelow(last.id, kind, defaultDepth);
               setPendingFocusId(newId);
             }}
@@ -646,6 +661,38 @@ export function EssayCanvas({
           </Button>
         ))}
       </div>
+
+      {/* Floating Bottom-Up Fact Induction Bar (appears only when user checks facts) */}
+      {selectedCount > 0 && (
+        <div className="sticky bottom-5 z-20 mt-6 flex justify-center pointer-events-none">
+          <div className="pointer-events-auto flex items-center gap-2.5 rounded-full border border-[var(--border)] bg-[var(--background)]/95 px-4 py-2 text-xs shadow-lg backdrop-blur-sm">
+            <Layers className="h-3.5 w-3.5 text-[var(--foreground)]" />
+            {selectedCount < 2 ? (
+              <span className="text-[var(--muted-foreground)]">{t('induceBarSelectedOne')}</span>
+            ) : (
+              <>
+                <span className="font-medium">
+                  {t('induceBarReady')}{' '}
+                  <span className="font-mono font-semibold">{selectedCount}</span>{' '}
+                  {t('induceBarFactsUnit')}
+                </span>
+                <Button size="xs" onClick={() => onSummonInduction(true)}>
+                  <Sparkles className="h-3 w-3" />
+                  {t('induceActionBtn')} ({selectedCount})
+                </Button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={onClearSelectedFacts}
+              title={t('clearSelection')}
+              className="inline-flex h-5 w-5 items-center justify-center rounded-full text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)] cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Provenance & Rewrite Comparison Modal */}
       <Dialog

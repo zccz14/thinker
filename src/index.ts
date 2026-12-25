@@ -48,7 +48,7 @@ export function createApp(options: AiRouteOptions = {}) {
       run_url: c.env.ATTEST_RUN_URL || '',
       policy: {
         norm_keys: 'memory-only-by-default-never-persisted-to-d1',
-        markup: 'thinker-markup-v2-proof',
+        markup: 'thinker-markup-v3-atoms',
         isolation: 'workspace-hash-scoped',
       },
     }),

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type DocumentRecord } from '../web/src/lib/api';
-import { computeLocalStats, type ThinkerMarkupV2 } from '../web/src/lib/markup';
+import { computeLocalStats, type ThinkerMarkup } from '../web/src/lib/markup';
 import {
   createEditorSession,
   DocumentSaveCoordinator,
@@ -24,8 +24,8 @@ function deferred<T>() {
 }
 
 function makeDoc(id: string, title: string, revision = 1): DocumentRecord {
-  const markup: ThinkerMarkupV2 = {
-    schema: 'thinker-markup/v2',
+  const markup: ThinkerMarkup = {
+    schema: 'thinker-markup/v3',
     blocks: [
       {
         id: 'b1',

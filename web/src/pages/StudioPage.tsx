@@ -25,6 +25,7 @@ import {
   runAuditApi,
   runDeduceApi,
   runDialogueApi,
+  runInduceApi,
   runResearchApi,
   saveDocumentApi,
   toggleStyleSamplePinApi,
@@ -42,7 +43,7 @@ import {
   type BlockKind,
   type Citation,
   type ThinkerBlock,
-  type ThinkerMarkupV2,
+  type ThinkerMarkup,
   type WorkbenchKind,
 } from '../lib/markup';
 import {
@@ -63,28 +64,31 @@ import { WorkbenchDrawer, type WorkbenchTab } from '../components/WorkbenchDrawe
 import { Button, Dialog, IconDropdown, cn } from '../components/ui/primitives';
 
 function defaultTabForBlock(block: ThinkerBlock | null): 'deduction' | 'research' {
-  if (block && (block.kind === 'question' || block.kind === 'open')) return 'deduction';
-  return 'research';
+  if (block && block.kind === 'claim') return 'research';
+  return 'deduction';
 }
 
-function resolveAdoptedDepth(parent: ThinkerBlock | null, targetKind: BlockKind): BlockDepth {
+function resolveAdoptedDepth(
+  parent: ThinkerBlock | null,
+  targetKind: BlockKind,
+  workbenchKind: WorkbenchKind,
+): BlockDepth {
   const parentDepth = parent?.depth ?? 0;
-  if (
-    parent &&
-    (parent.kind === 'question' || parent.kind === 'open') &&
-    (targetKind === 'hypothesis' || targetKind === 'breakdown' || targetKind === 'explanation')
-  ) {
+  if (workbenchKind === 'induction') {
+    return parentDepth;
+  }
+  if (parent && parent.kind === 'question' && targetKind === 'claim') {
     return Math.min(parentDepth + 1, 2) as BlockDepth;
   }
-  if (targetKind === 'evidence' || targetKind === 'breakdown' || targetKind === 'explanation') {
+  if (parent && parent.kind === 'claim' && targetKind === 'fact') {
     return Math.min(parentDepth + 1, 2) as BlockDepth;
   }
   return parentDepth;
 }
 
-const FALLBACK_MARKUP: ThinkerMarkupV2 = {
-  schema: 'thinker-markup/v2',
-  blocks: [createHumanBlock('question', '', 0)],
+const FALLBACK_MARKUP: ThinkerMarkup = {
+  schema: 'thinker-markup/v3',
+  blocks: [createHumanBlock('fact', '', 0)],
 };
 
 export function StudioPage({
@@ -106,7 +110,7 @@ export function StudioPage({
   const [offlineDraft, setOfflineDraft] = useState<{
     title: string;
     subtitle: string;
-    markup: ThinkerMarkupV2;
+    markup: ThinkerMarkup;
   }>({ title: '', subtitle: '', markup: FALLBACK_MARKUP });
 
   const [extraDocuments, setExtraDocuments] = useState<DocumentSummary[]>([]);
@@ -115,6 +119,7 @@ export function StudioPage({
   const [loadingMoreDocs, setLoadingMoreDocs] = useState(false);
 
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
+  const [selectedFactIds, setSelectedFactIds] = useState<Set<string>>(() => new Set());
   const [highlightedBlockIds, setHighlightedBlockIds] = useState<Set<string>>(() => new Set());
   const [scrollTargetBlockId, setScrollTargetBlockId] = useState<string | null>(null);
 
@@ -252,13 +257,14 @@ export function StudioPage({
             data.document.markup.blocks.length > 0
               ? data.document.markup
               : {
-                  schema: 'thinker-markup/v2' as const,
-                  blocks: [createHumanBlock('question', '', 0)],
+                  schema: 'thinker-markup/v3' as const,
+                  blocks: [createHumanBlock('fact', '', 0)],
                 },
         };
 
         coordinator.setSession(createEditorSession(workspaceToken, normalizedDoc));
         setWorkbenchEntries(data.workbench);
+        setSelectedFactIds(new Set());
         setConflictOpen(false);
         setFocusedBlockId((prev) =>
           prev && normalizedDoc.markup.blocks.some((b) => b.id === prev)
@@ -299,6 +305,7 @@ export function StudioPage({
     if (!activeDocId) {
       coordinator.setSession(null);
       setWorkbenchEntries([]);
+      setSelectedFactIds(new Set());
       return;
     }
     const current = coordinator.getSession();
@@ -314,10 +321,10 @@ export function StudioPage({
 
   const applyDocumentEdit = useCallback(
     (
-      updater: (curr: { title: string; subtitle: string; markup: ThinkerMarkupV2 }) => {
+      updater: (curr: { title: string; subtitle: string; markup: ThinkerMarkup }) => {
         title?: string;
         subtitle?: string;
-        markup?: ThinkerMarkupV2;
+        markup?: ThinkerMarkup;
       },
     ) => {
       const current = coordinator.getSession();
@@ -351,6 +358,11 @@ export function StudioPage({
   const anchoredBlock = useMemo(
     () => markup.blocks.find((b) => b.id === focusedBlockId) ?? null,
     [markup.blocks, focusedBlockId],
+  );
+
+  const selectedFacts = useMemo(
+    () => markup.blocks.filter((b) => b.kind === 'fact' && selectedFactIds.has(b.id)),
+    [markup.blocks, selectedFactIds],
   );
 
   const workbenchCountByBlock = useMemo(() => {
@@ -421,6 +433,7 @@ export function StudioPage({
       });
       coordinator.setSession(createEditorSession(current.workspaceToken, res.document));
       setWorkbenchEntries([]);
+      setSelectedFactIds(new Set());
       setActiveDocId(res.document.id);
       setConflictOpen(false);
       await queryClient.invalidateQueries({ queryKey: ['documents', current.workspaceToken] });
@@ -516,6 +529,32 @@ export function StudioPage({
     [config.chatModel, config.normApiKey, lang, runAiTask, t],
   );
 
+  const runInduceForFacts = useCallback(
+    async (targetFacts: ThinkerBlock[], userPrompt: string) => {
+      const validIds = targetFacts.filter((b) => b.text.trim().length > 0).map((b) => b.id);
+      if (validIds.length < 2) {
+        toast.info(t('inductionNeedMoreFacts'));
+        return;
+      }
+      await runAiTask(
+        'deduction',
+        (snap) =>
+          runInduceApi(snap.workspaceToken, config.normApiKey, {
+            documentId: snap.documentId,
+            blockIds: validIds,
+            model: config.chatModel,
+            userPrompt,
+            lang,
+            title: snap.title || t('untitledEssay'),
+            subtitle: snap.subtitle,
+            markup: snap.markup,
+          }),
+        (res) => setWorkbenchEntries((prev) => [res.entry, ...prev]),
+      );
+    },
+    [config.chatModel, config.normApiKey, lang, runAiTask, t],
+  );
+
   const handleRunResearch = useCallback(
     (userFocus: string) => {
       if (anchoredBlock) void runResearchForBlock(anchoredBlock, userFocus);
@@ -528,6 +567,13 @@ export function StudioPage({
       if (anchoredBlock) void runDeduceForBlock(anchoredBlock, userPrompt);
     },
     [anchoredBlock, runDeduceForBlock],
+  );
+
+  const handleRunInduce = useCallback(
+    (userPrompt: string) => {
+      void runInduceForFacts(selectedFacts, userPrompt);
+    },
+    [runInduceForFacts, selectedFacts],
   );
 
   const handleRunDialogue = useCallback(
@@ -571,6 +617,30 @@ export function StudioPage({
       (res) => setWorkbenchEntries((prev) => [res.entry, ...prev]),
     );
   }, [config.chatModel, config.normApiKey, lang, runAiTask, t]);
+
+  const handleToggleSelectFact = useCallback((blockId: string) => {
+    setSelectedFactIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(blockId)) next.delete(blockId);
+      else next.add(blockId);
+      return next;
+    });
+  }, []);
+
+  const handleClearSelectedFacts = useCallback(() => {
+    setSelectedFactIds(new Set());
+  }, []);
+
+  const handleSummonInduction = useCallback(
+    (autoRun: boolean) => {
+      setWorkbenchOpen(true);
+      setWorkbenchTab('deduction');
+      if (autoRun && selectedFacts.length >= 2 && aiBusyRef.current === null) {
+        void runInduceForFacts(selectedFacts, '');
+      }
+    },
+    [runInduceForFacts, selectedFacts],
+  );
 
   const handleSummonWorkbench = useCallback(
     (blockId: string, preferredTab?: 'deduction' | 'research', autoRunIfEmpty = false) => {
@@ -662,6 +732,14 @@ export function StudioPage({
   };
 
   const handleUpdateBlockKind = (blockId: string, kind: BlockKind) => {
+    if (kind !== 'fact') {
+      setSelectedFactIds((prev) => {
+        if (!prev.has(blockId)) return prev;
+        const next = new Set(prev);
+        next.delete(blockId);
+        return next;
+      });
+    }
     applyDocumentEdit((curr) => ({
       markup: {
         ...curr.markup,
@@ -698,7 +776,7 @@ export function StudioPage({
 
   const handleInsertBlockBelow = (
     afterBlockId: string,
-    kind: BlockKind = 'explanation',
+    kind: BlockKind = 'claim',
     depth: BlockDepth = 0,
   ): string => {
     const fresh = createHumanBlock(kind, '', depth);
@@ -722,6 +800,13 @@ export function StudioPage({
     const neighbor = currBlocks[idx - 1] ?? currBlocks[idx + 1];
     const originDocId = currSession?.documentId ?? null;
     const originWorkspace = currSession?.workspaceToken ?? null;
+
+    setSelectedFactIds((prev) => {
+      if (!prev.has(blockId)) return prev;
+      const next = new Set(prev);
+      next.delete(blockId);
+      return next;
+    });
 
     applyDocumentEdit((curr) => {
       if (curr.markup.blocks.length <= 1) return {};
@@ -765,32 +850,37 @@ export function StudioPage({
     items: AdoptBatchItem[],
     workbenchKind: WorkbenchKind,
     targetKind: BlockKind,
+    insertAfterBlockId?: string,
   ) => {
     const cleanItems = items.filter((it) => it.text.trim().length > 0);
     if (cleanItems.length === 0) return;
 
-    const targetDepth = resolveAdoptedDepth(anchoredBlock, targetKind);
+    const anchorId = insertAfterBlockId ?? focusedBlockId;
+    const anchorBlock =
+      (anchorId ? markup.blocks.find((b) => b.id === anchorId) : null) ?? anchoredBlock;
+    const targetDepth = resolveAdoptedDepth(anchorBlock, targetKind, workbenchKind);
     const adoptedBlocks = cleanItems.map((it) =>
       createAdoptedAiBlock(it.text.trim(), workbenchKind, targetKind, targetDepth, it.sources),
     );
 
     applyDocumentEdit((curr) => {
-      const idx = focusedBlockId
-        ? curr.markup.blocks.findIndex((b) => b.id === focusedBlockId)
-        : -1;
+      const idx = anchorId ? curr.markup.blocks.findIndex((b) => b.id === anchorId) : -1;
       const nextBlocks = [...curr.markup.blocks];
       nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, ...adoptedBlocks);
       return { markup: { ...curr.markup, blocks: nextBlocks } };
     });
 
+    if (workbenchKind === 'induction') {
+      setSelectedFactIds(new Set());
+    }
     setFocusedBlockId(adoptedBlocks[0].id);
     flashHighlight(adoptedBlocks.map((b) => b.id));
 
-    if (targetKind === 'hypothesis') {
+    if (targetKind === 'claim') {
       setWorkbenchTab('research');
-      toast.success(`${adoptedBlocks.length} ${t('adoptedHypothesesBatchToast')}`);
-    } else if (targetKind === 'evidence') {
-      toast.success(`${adoptedBlocks.length} ${t('adoptedEvidenceBatchToast')}`);
+      toast.success(`${adoptedBlocks.length} ${t('adoptedClaimsBatchToast')}`);
+    } else if (targetKind === 'fact') {
+      toast.success(`${adoptedBlocks.length} ${t('adoptedFactsBatchToast')}`);
     } else {
       toast.success(t('adoptedToast'));
     }
@@ -801,15 +891,16 @@ export function StudioPage({
     workbenchKind: WorkbenchKind,
     targetKind: BlockKind,
     sources?: Citation[],
+    insertAfterBlockId?: string,
   ) => {
-    handleAdoptBatch([{ text, sources }], workbenchKind, targetKind);
+    handleAdoptBatch([{ text, sources }], workbenchKind, targetKind, insertAfterBlockId);
   };
 
-  const handleSaveAsOpen = (text: string, workbenchKind: WorkbenchKind) => {
-    const openNode = createAdoptedAiBlock(
+  const handleSaveAsQuestion = (text: string, workbenchKind: WorkbenchKind) => {
+    const questionNode = createAdoptedAiBlock(
       text.trim(),
       workbenchKind,
-      'open',
+      'question',
       anchoredBlock?.depth ?? 0,
     );
     applyDocumentEdit((curr) => {
@@ -817,12 +908,12 @@ export function StudioPage({
         ? curr.markup.blocks.findIndex((b) => b.id === focusedBlockId)
         : -1;
       const nextBlocks = [...curr.markup.blocks];
-      nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, openNode);
+      nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, questionNode);
       return { markup: { ...curr.markup, blocks: nextBlocks } };
     });
-    setFocusedBlockId(openNode.id);
-    flashHighlight([openNode.id]);
-    toast.success(t('savedAsOpenToast'));
+    setFocusedBlockId(questionNode.id);
+    flashHighlight([questionNode.id]);
+    toast.success(t('savedAsQuestionToast'));
   };
 
   const handleJumpToBlock = (blockId: string) => {
@@ -834,11 +925,11 @@ export function StudioPage({
   const handleNewEssay = async () => {
     const ok = await ensureFlushedBeforeNavigation();
     if (!ok) return;
-    const fresh: ThinkerMarkupV2 = {
-      schema: 'thinker-markup/v2',
+    const fresh: ThinkerMarkup = {
+      schema: 'thinker-markup/v3',
       blocks: [
-        createHumanBlock('question', '', 0),
-        createHumanBlock('hypothesis', '', 0),
+        createHumanBlock('fact', '', 0),
+        createHumanBlock('claim', '', 0),
       ],
     };
     try {
@@ -884,6 +975,7 @@ export function StudioPage({
       if (id === activeDocId) {
         coordinator.setSession(null);
         setWorkbenchEntries([]);
+        setSelectedFactIds(new Set());
         const remaining = documents.filter((d) => d.id !== id);
         setActiveDocId(remaining[0]?.id ?? null);
       }
@@ -921,6 +1013,7 @@ export function StudioPage({
     bootstrappedWorkspaceRef.current = null;
     coordinator.setSession(null);
     setWorkbenchEntries([]);
+    setSelectedFactIds(new Set());
     setActiveDocId(null);
     setConfig(next);
     void queryClient.invalidateQueries();
@@ -999,7 +1092,9 @@ export function StudioPage({
               if (workbenchOpen && workbenchTab !== 'audit') setWorkbenchOpen(false);
               else {
                 setWorkbenchOpen(true);
-                setWorkbenchTab(defaultTabForBlock(anchoredBlock));
+                setWorkbenchTab(
+                  selectedFacts.length >= 2 ? 'deduction' : defaultTabForBlock(anchoredBlock),
+                );
               }
             }}
             title={`${t('openWorkbench')} (⌘K)`}
@@ -1084,7 +1179,7 @@ export function StudioPage({
         </div>
       </header>
 
-      {/* Main Split: Quiet Proof Canvas + On-Demand Isolated Workbench */}
+      {/* Main Split: Quiet Three-Atom Canvas + On-Demand Isolated Workbench */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <main className="flex-1 overflow-y-auto">
           <EssayCanvas
@@ -1092,12 +1187,16 @@ export function StudioPage({
             subtitle={subtitle}
             blocks={markup.blocks}
             focusedBlockId={focusedBlockId}
+            selectedFactIds={selectedFactIds}
             highlightedBlockIds={highlightedBlockIds}
             scrollTargetBlockId={scrollTargetBlockId}
             workbenchCountByBlock={workbenchCountByBlock}
             onChangeTitle={(v) => applyDocumentEdit(() => ({ title: v }))}
             onChangeSubtitle={(v) => applyDocumentEdit(() => ({ subtitle: v }))}
             onFocusBlock={setFocusedBlockId}
+            onToggleSelectFact={handleToggleSelectFact}
+            onClearSelectedFacts={handleClearSelectedFacts}
+            onSummonInduction={handleSummonInduction}
             onUpdateBlockText={handleUpdateBlockText}
             onUpdateBlockKind={handleUpdateBlockKind}
             onUpdateBlockDepth={handleUpdateBlockDepth}
@@ -1114,28 +1213,31 @@ export function StudioPage({
           onChangeTab={setWorkbenchTab}
           onClose={() => setWorkbenchOpen(false)}
           anchoredBlock={anchoredBlock}
+          selectedFacts={selectedFacts}
+          allBlocks={markup.blocks}
           stats={stats}
           entries={workbenchEntries}
           busyKind={busyKind}
           activeModel={config.chatModel}
+          onClearSelectedFacts={handleClearSelectedFacts}
           onRunResearch={handleRunResearch}
           onRunDeduce={handleRunDeduce}
+          onRunInduce={handleRunInduce}
           onRunDialogue={handleRunDialogue}
           onRunAudit={handleRunAudit}
           onAdoptSnippet={handleAdoptSnippet}
           onAdoptBatch={handleAdoptBatch}
-          onSaveAsOpen={handleSaveAsOpen}
+          onSaveAsQuestion={handleSaveAsQuestion}
           onJumpToBlock={handleJumpToBlock}
         />
       </div>
 
-      {/* Quiet Proof Metrics & Provenance Footer */}
+      {/* Quiet Three-Atom Metrics & Provenance Footer */}
       <footer className="flex h-8 shrink-0 items-center justify-between border-t border-[var(--border)] bg-[var(--background)] px-4 text-[11px] text-[var(--muted-foreground)]">
         <div className="flex items-center gap-3 overflow-x-auto whitespace-nowrap">
           <span className="font-mono">
-            {stats.countsByKind.question} {t('kind_question')} · {stats.countsByKind.hypothesis}{' '}
-            {t('kind_hypothesis')} · {stats.countsByKind.evidence} {t('kind_evidence')} ·{' '}
-            {stats.countsByKind.open} {t('kind_open')}
+            {stats.countsByKind.fact} {t('kind_fact')} · {stats.countsByKind.claim}{' '}
+            {t('kind_claim')} · {stats.countsByKind.question} {t('kind_question')}
           </span>
           <span className="hidden items-center gap-2 md:inline-flex">
             <span className="inline-flex items-center gap-1">

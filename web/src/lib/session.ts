@@ -1,5 +1,5 @@
 import { ApiError, type DocumentRecord } from './api';
-import type { DocumentStats, ThinkerMarkupV2 } from './markup';
+import type { DocumentStats, ThinkerMarkup } from './markup';
 
 export type SaveStatus = 'saved' | 'dirty' | 'saving' | 'conflict' | 'error';
 
@@ -8,7 +8,7 @@ export interface EditorSession {
   documentId: string;
   title: string;
   subtitle: string;
-  markup: ThinkerMarkupV2;
+  markup: ThinkerMarkup;
   serverRevision: number;
   editVersion: number;
   savedVersion: number;
@@ -22,7 +22,7 @@ export interface SaveDocumentRequest {
   documentId: string;
   title: string;
   subtitle: string;
-  markup: ThinkerMarkupV2;
+  markup: ThinkerMarkup;
   expectedRevision: number;
 }
 
@@ -58,7 +58,7 @@ export function mutateEditorSession(
   patch: {
     title?: string;
     subtitle?: string;
-    markup?: ThinkerMarkupV2;
+    markup?: ThinkerMarkup;
   },
 ): EditorSession {
   return {
@@ -140,7 +140,7 @@ export class DocumentSaveCoordinator {
   /**
    * Apply a local edit to the active session and schedule a debounced save.
    */
-  applyEdit(patch: { title?: string; subtitle?: string; markup?: ThinkerMarkupV2 }): EditorSession | null {
+  applyEdit(patch: { title?: string; subtitle?: string; markup?: ThinkerMarkup }): EditorSession | null {
     if (!this.session) return null;
     const next = mutateEditorSession(this.session, patch);
     this.session = next;

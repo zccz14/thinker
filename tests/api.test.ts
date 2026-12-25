@@ -113,8 +113,8 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
         body: JSON.stringify({
           title: 'Private Essay',
           markup: {
-            schema: 'thinker-markup/v2',
-            blocks: [{ id: 'b1', kind: 'hypothesis', depth: 0, text: 'Only tenant A sees this', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' }],
+            schema: 'thinker-markup/v3',
+            blocks: [{ id: 'b1', kind: 'claim', depth: 0, text: 'Only tenant A sees this', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' }],
           },
         }),
       },
@@ -142,8 +142,8 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
           title: 'Stale',
           expectedRevision: 99,
           markup: {
-            schema: 'thinker-markup/v2',
-            blocks: [{ id: 'b1', kind: 'hypothesis', depth: 0, text: 'x', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' }],
+            schema: 'thinker-markup/v3',
+            blocks: [{ id: 'b1', kind: 'claim', depth: 0, text: 'x', origin: 'human', updatedAt: '2026-12-24T00:00:00Z' }],
           },
         }),
       },
@@ -194,7 +194,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
         expect(parsedBody.store).toBe(false);
         expect(parsedBody.text).toEqual({ format: { type: 'json_object' } });
 
-        if (instructions.includes('empirical verification planner')) {
+        if (instructions.includes('empirical fact-retrieval planner')) {
           return makeResponsesSse({
             model: 'gpt-5.2',
             reasoning: 'Let me plan two concise queries...',
@@ -202,7 +202,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
             feeNanos: 500_000,
           });
         }
-        if (instructions.includes('empirical proof verifier')) {
+        if (instructions.includes('empirical fact verifier')) {
           return makeResponsesSse({
             model: 'gpt-5.2',
             reasoning: 'We need to verify the claim across Source 1...',
@@ -264,11 +264,11 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
     const env: Env = { DB: mock.db };
 
     const initialMarkup = {
-      schema: 'thinker-markup/v2',
+      schema: 'thinker-markup/v3',
       blocks: [
         {
           id: 'b_claim',
-          kind: 'hypothesis',
+          kind: 'claim',
           depth: 0,
           text: 'Inline autocomplete degrades structural rigor in essays.',
           origin: 'human',
@@ -276,7 +276,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
         },
         {
           id: 'b_edited',
-          kind: 'explanation',
+          kind: 'claim',
           depth: 1,
           text: 'Keep AI strictly outside the prose canvas.',
           origin: 'human_edited_ai',
@@ -412,7 +412,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
         const instructions = String(parsedBody.instructions ?? '');
         seenInstructions.push(instructions);
 
-        if (instructions.includes('联网检索词规划器')) {
+        if (instructions.includes('联网事实检索规划器')) {
           return makeResponsesSse({
             model: 'deepseek-flash',
             reasoning: 'We need Chinese queries for Feishu and Notion...',
@@ -420,7 +420,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
             feeNanos: 200_000,
           });
         }
-        if (instructions.includes('联网求证核验器')) {
+        if (instructions.includes('联网事实核验器')) {
           // Return native non-streaming JSON Responses payload with a giant reasoning item + concise Chinese message item
           return new Response(
             JSON.stringify({
@@ -491,11 +491,11 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
           body: JSON.stringify({
             title: '思考工具与云文档的区别',
             markup: {
-              schema: 'thinker-markup/v2',
+              schema: 'thinker-markup/v3',
               blocks: [
                 {
                   id: 'b_zh',
-                  kind: 'hypothesis',
+                  kind: 'claim',
                   depth: 0,
                   text: 'Notion / 飞书云文档主要要解决的是云文档协作，托管的问题，而不是深度思考的论证工具。',
                   origin: 'human',
@@ -532,7 +532,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
     const json = (await res.json()) as {
       entry: { payload: { verdictSummary: string; evidenceCards: Array<{ sourceUrl: string }> } };
     };
-    expect(seenInstructions.some((s) => s.includes('联网求证核验器'))).toBe(true);
+    expect(seenInstructions.some((s) => s.includes('联网事实核验器'))).toBe(true);
     expect(json.entry.payload.verdictSummary).toContain('证据支持该判断');
     expect(json.entry.payload.verdictSummary).not.toContain('We need to verify');
     expect(mock.dumpAllText()).not.toContain('We need to verify');
@@ -571,11 +571,11 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
           body: JSON.stringify({
             title: '测试防泄漏',
             markup: {
-              schema: 'thinker-markup/v2',
+              schema: 'thinker-markup/v3',
               blocks: [
                 {
                   id: 'b_1',
-                  kind: 'hypothesis',
+                  kind: 'claim',
                   depth: 0,
                   text: '这是一个中文命题。',
                   origin: 'human',
@@ -626,7 +626,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
           title: 'x'.repeat(201),
           subtitle: '',
           markup: {
-            schema: 'thinker-markup/v2',
+            schema: 'thinker-markup/v3',
             blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Test?', origin: 'human', updatedAt: new Date().toISOString() }],
           },
         }),
@@ -643,7 +643,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
           title: 'Strict CAS',
           subtitle: 'Scope',
           markup: {
-            schema: 'thinker-markup/v2',
+            schema: 'thinker-markup/v3',
             blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Valid?', origin: 'human', updatedAt: new Date().toISOString() }],
           },
         }),
@@ -662,7 +662,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
           title: 'No rev',
           subtitle: '',
           markup: {
-            schema: 'thinker-markup/v2',
+            schema: 'thinker-markup/v3',
             blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Updated', origin: 'human', updatedAt: new Date().toISOString() }],
           },
         }),
@@ -681,7 +681,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
           subtitle: 's'.repeat(501),
           expectedRevision: 1,
           markup: {
-            schema: 'thinker-markup/v2',
+            schema: 'thinker-markup/v3',
             blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Valid?', origin: 'human', updatedAt: new Date().toISOString() }],
           },
         }),
@@ -724,7 +724,7 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
           title: 'Rate Limit Proof',
           subtitle: 'Boundary: edge serverless workers only',
           markup: {
-            schema: 'thinker-markup/v2',
+            schema: 'thinker-markup/v3',
             blocks: [
               {
                 id: 'b_q',
@@ -885,4 +885,132 @@ describe('Thinker Worker API, OpenAI Responses Protocol & Soul Invariants', () =
     expect(offJson.entry.payload.candidateSnippet).toBe('');
   });
 
+
+  it('supports bottom-up multi-fact induction via POST /api/ai/induce and rejects <2 facts', async () => {
+    const { db } = createSqliteD1();
+    const env = { DB: db } as unknown as Env;
+    const token = 'ws_induce_token_0123456789abcdef';
+    const secretKey = 'sk-norm-induce-secret-9999';
+
+    const createAppBase = createApp();
+    const createRes = await createAppBase.fetch(
+      new Request('https://thinker.test/api/documents', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Pricing Induction',
+          subtitle: 'Scope: SMB SaaS',
+          markup: {
+            schema: 'thinker-markup/v3',
+            blocks: [
+              { id: 'f1', kind: 'fact', depth: 0, text: 'Team A cut seat price 30% and net retention rose 12%.', origin: 'human', updatedAt: '' },
+              { id: 'f2', kind: 'fact', depth: 0, text: 'Team B raised seat price 25% and self-serve churn doubled.', origin: 'human', updatedAt: '' },
+            ],
+          },
+        }),
+      }),
+      env,
+    );
+    expect(createRes.status).toBe(201);
+    const { document: doc } = (await createRes.json()) as { document: { id: string } };
+
+    // Reject < 2 facts with 400
+    const badRes = await createAppBase.fetch(
+      new Request('https://thinker.test/api/ai/induce', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Norm-Api-Key': secretKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          documentId: doc.id,
+          blockIds: ['f1'],
+          model: 'gpt-5.2',
+          lang: 'en',
+        }),
+      }),
+      env,
+    );
+    expect(badRes.status).toBe(400);
+
+    // Succeed with 2 facts, enforce deterministic branch IDs, strip <think>, and tag mode=induction
+    const induceApp = createApp({
+      fetcher: async () =>
+        makeResponsesSse({
+          model: 'gpt-5.2',
+          text: JSON.stringify({
+            coreTension: '<think>internal</think>Seat pricing elasticity drives SMB retention.',
+            framingNote: 'Two-case sample; check enterprise control.',
+            branches: [
+              {
+                id: 'same',
+                axis: 'Price Elasticity',
+                title: 'Self-serve sensitivity',
+                hypothesis: '<think>hmm</think>SMB self-serve retention responds strongly to seat price.',
+                reasoningChain: ['[Fact 1] price cut lifted retention', '[Fact 2] price hike doubled churn'],
+                assumptions: ['Comparable product quality'],
+                blindSpot: 'Only two teams sampled',
+                falsificationTest: 'Check an SMB tool that raised price without churn spike',
+                candidateSnippet: 'SMB self-serve retention is highly elastic to per-seat price changes.',
+              },
+              {
+                id: 'same',
+                axis: 'Threshold Effect',
+                title: 'Budget approval cliff',
+                hypothesis: 'Crossing monthly card limit triggers finance review.',
+                reasoningChain: ['[Fact 2] 25% hike pushed teams over approval cap'],
+                assumptions: ['Fixed manager discretionary cap'],
+                blindSpot: 'Contract sizes not reported',
+                falsificationTest: 'Compare churn above vs below discretionary cap',
+                candidateSnippet: 'Churn spikes when seat hikes cross manager card approval limits.',
+              },
+            ],
+            missingVariables: ['What happened to gross margin in Team A?'],
+          }),
+          feeNanos: 1800,
+        }),
+    });
+
+    const okRes = await induceApp.fetch(
+      new Request('https://thinker.test/api/ai/induce', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Norm-Api-Key': secretKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          documentId: doc.id,
+          blockIds: ['f2', 'f1'],
+          model: 'gpt-5.2',
+          userPrompt: 'Focus on pricing mechanism',
+          lang: 'en',
+        }),
+      }),
+      env,
+    );
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as {
+      entry: {
+        kind: string;
+        blockId: string;
+        payload: {
+          mode: string;
+          sourceFactIds: string[];
+          sourceFactPreviews: string[];
+          coreTension: string;
+          branches: Array<{ id: string; hypothesis: string }>;
+        };
+      };
+    };
+    expect(okJson.entry.kind).toBe('deduction');
+    expect(okJson.entry.blockId).toBe('f1');
+    expect(okJson.entry.payload.mode).toBe('induction');
+    expect(okJson.entry.payload.sourceFactIds).toEqual(['f1', 'f2']);
+    expect(okJson.entry.payload.sourceFactPreviews).toHaveLength(2);
+    expect(okJson.entry.payload.coreTension).not.toContain('<think>');
+    expect(okJson.entry.payload.branches.map((b) => b.id)).toEqual(['br_1', 'br_2']);
+    expect(okJson.entry.payload.branches[0].hypothesis).not.toContain('<think>');
+  });
 });
