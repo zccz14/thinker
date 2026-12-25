@@ -1,4 +1,4 @@
-import type { DocumentStats, ThinkerMarkupV2 } from './markup';
+import type { DocumentStats, ThinkerMarkup } from './markup';
 
 export interface DocumentSummary {
   id: string;
@@ -20,7 +20,7 @@ export interface DocumentRecord {
   id: string;
   title: string;
   subtitle: string;
-  markup: ThinkerMarkupV2;
+  markup: ThinkerMarkup;
   revision: number;
   createdAt: number;
   updatedAt: number;
@@ -125,7 +125,7 @@ export function listDocumentsApi(
 
 export function createDocumentApi(
   workspaceToken: string,
-  payload: { title: string; subtitle: string; markup: ThinkerMarkupV2; isSample?: boolean },
+  payload: { title: string; subtitle: string; markup: ThinkerMarkup; isSample?: boolean },
 ) {
   return requestJson<{ document: DocumentRecord; stats: DocumentStats }>('/api/documents', {
     method: 'POST',
@@ -152,7 +152,7 @@ export function saveDocumentApi(
   payload: {
     title: string;
     subtitle: string;
-    markup: ThinkerMarkupV2;
+    markup: ThinkerMarkup;
     expectedRevision: number;
   },
 ) {
@@ -204,7 +204,7 @@ export function runResearchApi(
     lang: 'zh' | 'en';
     title: string;
     subtitle: string;
-    markup: ThinkerMarkupV2;
+    markup: ThinkerMarkup;
   },
 ) {
   return requestJson<{ entry: WorkbenchEntryRecord }>('/api/ai/research', {
@@ -226,10 +226,33 @@ export function runDeduceApi(
     lang: 'zh' | 'en';
     title: string;
     subtitle: string;
-    markup: ThinkerMarkupV2;
+    markup: ThinkerMarkup;
   },
 ) {
   return requestJson<{ entry: WorkbenchEntryRecord }>('/api/ai/deduce', {
+    method: 'POST',
+    workspaceToken,
+    normApiKey,
+    body,
+  });
+}
+
+
+export function runInduceApi(
+  workspaceToken: string,
+  normApiKey: string,
+  body: {
+    documentId: string;
+    blockIds: string[];
+    model: string;
+    userPrompt?: string;
+    lang: 'zh' | 'en';
+    title: string;
+    subtitle: string;
+    markup: ThinkerMarkup;
+  },
+) {
+  return requestJson<{ entry: WorkbenchEntryRecord }>('/api/ai/induce', {
     method: 'POST',
     workspaceToken,
     normApiKey,
@@ -249,7 +272,7 @@ export function runDialogueApi(
     lang: 'zh' | 'en';
     title: string;
     subtitle: string;
-    markup: ThinkerMarkupV2;
+    markup: ThinkerMarkup;
   },
 ) {
   return requestJson<{ entry: WorkbenchEntryRecord }>('/api/ai/dialogue', {
@@ -269,7 +292,7 @@ export function runAuditApi(
     lang: 'zh' | 'en';
     title: string;
     subtitle: string;
-    markup: ThinkerMarkupV2;
+    markup: ThinkerMarkup;
   },
 ) {
   return requestJson<{ entry: WorkbenchEntryRecord; stats: DocumentStats }>('/api/ai/audit', {

@@ -4,7 +4,7 @@ import {
   MAX_TITLE_CHARS,
   extractStyleEdits,
   upgradeStoredMarkup,
-  type ThinkerMarkupV2,
+  type ThinkerMarkup,
 } from './markup';
 
 export interface DocumentSummary {
@@ -27,7 +27,7 @@ export interface DocumentRecord {
   id: string;
   title: string;
   subtitle: string;
-  markup: ThinkerMarkupV2;
+  markup: ThinkerMarkup;
   revision: number;
   createdAt: number;
   updatedAt: number;
@@ -129,7 +129,7 @@ export async function listDocuments(
     let blockCount = 0;
     let charCount = 0;
     try {
-      const parsed = JSON.parse(row.markup_json) as ThinkerMarkupV2;
+      const parsed = JSON.parse(row.markup_json) as ThinkerMarkup;
       if (Array.isArray(parsed.blocks)) {
         blockCount = parsed.blocks.length;
         for (const b of parsed.blocks) charCount += (b.text ?? '').trim().length;
@@ -193,7 +193,7 @@ function buildStyleSyncStatements(
   db: D1Database,
   workspaceHash: string,
   documentId: string,
-  markup: ThinkerMarkupV2,
+  markup: ThinkerMarkup,
   now: number,
 ): D1PreparedStatement[] {
   const edits = extractStyleEdits(markup);
@@ -260,7 +260,7 @@ export async function createDocument(
   input: {
     title: string;
     subtitle?: string;
-    markup: ThinkerMarkupV2;
+    markup: ThinkerMarkup;
     skipStyleSync?: boolean;
   },
 ): Promise<DocumentRecord> {
@@ -292,7 +292,7 @@ export async function updateDocument(
   input: {
     title: string;
     subtitle?: string;
-    markup: ThinkerMarkupV2;
+    markup: ThinkerMarkup;
     expectedRevision: number;
   },
 ): Promise<DocumentRecord> {

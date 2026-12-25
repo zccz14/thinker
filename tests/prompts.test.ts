@@ -4,6 +4,7 @@ import {
   PLAIN_LANGUAGE_DISCIPLINE,
   PLAIN_LANGUAGE_DISCIPLINE_ZH,
   buildDeductionMessages,
+  buildInductionMessages,
   buildResearchSynthesisMessages,
   clampText,
   detectContentLanguage,
@@ -13,7 +14,7 @@ import {
   verifyEvidenceCards,
 } from '../src/prompts';
 
-describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discipline', () => {
+describe('Prompt Grounding, Induction, Language Detection & Plain Language Discipline', () => {
   it('filters out hallucinated citation URLs, preserves raw sourceExcerpt, and synthesizes adoptText', () => {
     const realSources = [
       {
@@ -49,7 +50,7 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
     expect(verified[0].adoptText).toContain('42%');
   });
 
-  it('keeps up to 6 verified evidence cards with explicit adoptText for multi-select picking', () => {
+  it('keeps up to 6 verified fact cards with explicit adoptText for multi-select picking', () => {
     const sources = Array.from({ length: 7 }, (_, i) => ({
       url: `https://example.org/src-${i + 1}`,
       title: `Source ${i + 1}`,
@@ -60,14 +61,14 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
       headline: `Finding ${i + 1}`,
       dataPoint: `Metric ${i + 1}`,
       analysis: `Analysis ${i + 1}`,
-      adoptText: `Direct evidence statement ${i + 1}.`,
+      adoptText: `Direct fact statement ${i + 1}.`,
       sourceTitle: s.title,
       sourceUrl: s.url,
     }));
 
     const verified = verifyEvidenceCards(rawCards, sources);
     expect(verified).toHaveLength(6);
-    expect(verified[0].adoptText).toBe('Direct evidence statement 1.');
+    expect(verified[0].adoptText).toBe('Direct fact statement 1.');
     expect(verified[5].sourceExcerpt).toBe('Excerpt 6');
   });
 
@@ -81,7 +82,7 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
 
     expect(
       detectContentLanguage({
-        targetText: 'Thinker (沉思者) isolates AI reasoning from the main proof canvas.',
+        targetText: 'Thinker (沉思者) isolates AI reasoning from the main canvas.',
         fallback: 'zh',
       }),
     ).toBe('en');
@@ -96,12 +97,12 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
     ).toBe('zh');
   });
 
-  it('uses native Chinese and English prompts with orthogonal axes for Question nodes', () => {
+  it('builds bilingual deduction, induction, and verification prompts using the three atoms', () => {
     const zhMsgs = buildDeductionMessages({
-      title: '测试证明',
+      title: '测试思考',
       block: { id: 'b1', kind: 'question', depth: 0, text: '为什么团队协作文档不适合深度论证？', origin: 'human', updatedAt: '' },
       markup: {
-        schema: 'thinker-markup/v2',
+        schema: 'thinker-markup/v3',
         blocks: [{ id: 'b1', kind: 'question', depth: 0, text: '为什么团队协作文档不适合深度论证？', origin: 'human', updatedAt: '' }],
       },
       userPrompt: '',
@@ -109,14 +110,14 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
       lang: 'zh',
     });
     expect(zhMsgs[0].content).toContain(PLAIN_LANGUAGE_DISCIPLINE_ZH);
-    expect(zhMsgs[0].content).toContain('正交猜想生成器');
+    expect(zhMsgs[0].content).toContain('正交判断生成器');
     expect(zhMsgs[0].content).toContain('"axis": string');
 
     const enMsgs = buildDeductionMessages({
-      title: 'Test Proof',
+      title: 'Test Thinking',
       block: { id: 'b1', kind: 'question', depth: 0, text: 'Why do chat tools fragment reasoning?', origin: 'human', updatedAt: '' },
       markup: {
-        schema: 'thinker-markup/v2',
+        schema: 'thinker-markup/v3',
         blocks: [{ id: 'b1', kind: 'question', depth: 0, text: 'Why do chat tools fragment reasoning?', origin: 'human', updatedAt: '' }],
       },
       userPrompt: '',
@@ -124,15 +125,30 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
       lang: 'en',
     });
     expect(enMsgs[0].content).toContain(PLAIN_LANGUAGE_DISCIPLINE);
-    expect(enMsgs[0].content).toContain('orthogonal candidate Hypotheses');
+    expect(enMsgs[0].content).toContain('orthogonal candidate Claims');
     expect(enMsgs[0].content).toContain('"axis": string');
+
+    const f1 = { id: 'f1', kind: 'fact' as const, depth: 0 as const, text: '案例 A：改定价后留存跌了 18%。', origin: 'human' as const, updatedAt: '' };
+    const f2 = { id: 'f2', kind: 'fact' as const, depth: 0 as const, text: '案例 B：竞品降价后小客户流失更快。', origin: 'human' as const, updatedAt: '' };
+    const induceZh = buildInductionMessages({
+      title: '定价归因',
+      selectedBlocks: [f1, f2],
+      markup: { schema: 'thinker-markup/v3', blocks: [f1, f2] },
+      userPrompt: '找出共同机制',
+      styleSamples: [],
+      lang: 'zh',
+    });
+    expect(induceZh[0].content).toContain('自下而上归纳引擎');
+    expect(induceZh[1].content).toContain('[事实 1 | f1]');
+    expect(induceZh[1].content).toContain('[事实 2 | f2]');
+    expect(induceZh[1].content).toContain('找出共同机制');
 
     const researchZh = buildResearchSynthesisMessages({
       title: '云文档与思考工具',
-      block: { id: 'b1', kind: 'hypothesis', depth: 0, text: '飞书云文档核心解决协作问题', origin: 'human', updatedAt: '' },
+      block: { id: 'b1', kind: 'claim', depth: 0, text: '飞书云文档核心解决协作问题', origin: 'human', updatedAt: '' },
       markup: {
-        schema: 'thinker-markup/v2',
-        blocks: [{ id: 'b1', kind: 'hypothesis', depth: 0, text: '飞书云文档核心解决协作问题', origin: 'human', updatedAt: '' }],
+        schema: 'thinker-markup/v3',
+        blocks: [{ id: 'b1', kind: 'claim', depth: 0, text: '飞书云文档核心解决协作问题', origin: 'human', updatedAt: '' }],
       },
       userFocus: '',
       sources: [],
@@ -168,9 +184,9 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
     expect(stripReasoningMarkup(withUnclosedThink)).toBe('Final text');
 
     const noisyPreamble =
-      'We need to verify the claim {draft}. Source 1: Notion docs.\n{"verdictSummary":"证据支持该判断。","confidence":"high"}';
+      'We need to verify the claim {draft}. Source 1: Notion docs.\n{"verdictSummary":"事实支持该判断。","confidence":"high"}';
     expect(extractJsonFromModelOutput(noisyPreamble)).toEqual({
-      verdictSummary: '证据支持该判断。',
+      verdictSummary: '事实支持该判断。',
       confidence: 'high',
     });
   });
@@ -181,7 +197,7 @@ describe('Prompt Grounding, Language Detection, Anti-CoT & Plain Language Discip
         'We need to verify the claim: Notion/Feishu docs mainly solve cloud collaboration. Source 1: Notion...',
       ),
     ).toBe(true);
-    expect(looksLikeChainOfThought('证据基本支持该判断，但两款产品近年也在补齐知识库能力。')).toBe(false);
+    expect(looksLikeChainOfThought('事实基本支持该判断，但两款产品近年也在补齐知识库能力。')).toBe(false);
 
     const longSentence = '第一句结论很明确。第二句补充了边界条件。第三句展开了过多细节导致篇幅超出了右侧窄栏的阅读预算。';
     const clamped = clampText(longSentence, 26);

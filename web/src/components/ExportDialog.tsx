@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Copy, Download } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
-import { exportClientMarkdown, type ThinkerMarkupV1 } from '../lib/markup';
+import { exportClientMarkdown, type ThinkerMarkup } from '../lib/markup';
 import { Button, Dialog, cn } from './ui/primitives';
 
 export function ExportDialog({
@@ -15,7 +15,7 @@ export function ExportDialog({
   onClose: () => void;
   title: string;
   subtitle: string;
-  markup: ThinkerMarkupV1;
+  markup: ThinkerMarkup;
 }) {
   const { t } = useI18n();
   const [tab, setTab] = useState<'markdown' | 'markup'>('markdown');

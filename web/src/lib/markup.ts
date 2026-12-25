@@ -1,28 +1,15 @@
-export type BlockKind =
-  | 'question'
-  | 'hypothesis'
-  | 'breakdown'
-  | 'explanation'
-  | 'evidence'
-  | 'open';
+export type BlockKind = 'fact' | 'claim' | 'question';
 
 export type BlockDepth = 0 | 1 | 2;
 export type BlockOrigin = 'human' | 'ai_adopted' | 'human_edited_ai';
-export type WorkbenchKind = 'research' | 'deduction' | 'dialogue';
+export type WorkbenchKind = 'research' | 'deduction' | 'induction' | 'dialogue';
 
 export const MAX_TITLE_CHARS = 200;
 export const MAX_SUBTITLE_CHARS = 500;
 export const MAX_BLOCKS = 600;
 export const MAX_BLOCK_CHARS = 20_000;
 
-export const BLOCK_KINDS: readonly BlockKind[] = [
-  'question',
-  'hypothesis',
-  'breakdown',
-  'explanation',
-  'evidence',
-  'open',
-];
+export const BLOCK_KINDS: readonly BlockKind[] = ['fact', 'claim', 'question'];
 
 export interface Citation {
   title: string;
@@ -47,12 +34,12 @@ export interface ThinkerBlock {
   updatedAt: string;
 }
 
-export interface ThinkerMarkupV2 {
-  schema: 'thinker-markup/v2';
+export interface ThinkerMarkupV3 {
+  schema: 'thinker-markup/v3';
   blocks: ThinkerBlock[];
 }
 
-export type ThinkerMarkupV1 = ThinkerMarkupV2;
+export type ThinkerMarkup = ThinkerMarkupV3;
 
 export interface ProofBranchWeight {
   label: string;
@@ -73,7 +60,7 @@ export interface DocumentStats {
   editedAiPct: number;
   aiPct: number;
   countsByKind: Record<BlockKind, number>;
-  unsupportedHypothesisIds: string[];
+  unsupportedClaimIds: string[];
   branches: ProofBranchWeight[];
 }
 
@@ -107,7 +94,7 @@ export function makeBlockId(): string {
 }
 
 export function createHumanBlock(
-  kind: BlockKind = 'explanation',
+  kind: BlockKind = 'claim',
   text = '',
   depth: BlockDepth = 0,
 ): ThinkerBlock {
@@ -124,7 +111,7 @@ export function createHumanBlock(
 export function createAdoptedAiBlock(
   text: string,
   workbenchKind: WorkbenchKind,
-  kind: BlockKind = 'evidence',
+  kind: BlockKind = 'fact',
   depth: BlockDepth = 1,
   sources?: Citation[],
 ): ThinkerBlock {
@@ -167,14 +154,42 @@ export function updateBlockTextWithProvenance(block: ThinkerBlock, nextText: str
   return { ...block, text: nextText, origin: 'human_edited_ai', updatedAt: now };
 }
 
-export function computeLocalStats(markup: ThinkerMarkupV2): DocumentStats {
+function claimHasGroundingFacts(blocks: ThinkerBlock[], index: number): boolean {
+  const claim = blocks[index];
+
+  for (let j = index + 1; j < blocks.length; j += 1) {
+    const next = blocks[j];
+    const endsScope =
+      next.depth <= claim.depth && (next.kind === 'question' || next.kind === 'claim');
+    if (endsScope) break;
+    if (next.kind === 'fact' && next.text.trim().length > 0) {
+      return true;
+    }
+  }
+
+  for (let j = index - 1; j >= 0; j -= 1) {
+    const prev = blocks[j];
+    if (prev.kind === 'question') break;
+    if (prev.kind === 'fact' && prev.text.trim().length > 0 && prev.depth >= claim.depth) {
+      return true;
+    }
+    if (
+      prev.kind === 'claim' &&
+      prev.depth <= claim.depth &&
+      prev.aiSource?.workbenchKind !== 'induction'
+    ) {
+      break;
+    }
+  }
+
+  return false;
+}
+
+export function computeLocalStats(markup: ThinkerMarkup): DocumentStats {
   const countsByKind: Record<BlockKind, number> = {
+    fact: 0,
+    claim: 0,
     question: 0,
-    hypothesis: 0,
-    breakdown: 0,
-    explanation: 0,
-    evidence: 0,
-    open: 0,
   };
 
   let humanChars = 0;
@@ -192,42 +207,22 @@ export function computeLocalStats(markup: ThinkerMarkupV2): DocumentStats {
   const totalChars = humanChars + editedAiChars + aiChars;
   const pct = (n: number) => (totalChars === 0 ? 0 : Math.round((n / totalChars) * 100));
 
-  const unsupportedHypothesisIds: string[] = [];
+  const unsupportedClaimIds: string[] = [];
   for (let i = 0; i < markup.blocks.length; i += 1) {
     const b = markup.blocks[i];
-    if (b.kind !== 'hypothesis' || !b.text.trim()) continue;
-    let hasSupport = false;
-    for (let j = i + 1; j < markup.blocks.length; j += 1) {
-      const next = markup.blocks[j];
-      if (next.depth < b.depth) break;
-      if (
-        next.depth === b.depth &&
-        (next.kind === 'question' || next.kind === 'hypothesis' || next.kind === 'open')
-      ) {
-        break;
-      }
-      if (
-        (next.kind === 'evidence' && next.text.trim().length > 0) ||
-        (next.kind === 'explanation' &&
-          next.depth > b.depth &&
-          (next.aiSource?.sources?.length ?? 0) > 0)
-      ) {
-        hasSupport = true;
-        break;
-      }
+    if (b.kind === 'claim' && b.text.trim() && !claimHasGroundingFacts(markup.blocks, i)) {
+      unsupportedClaimIds.push(b.id);
     }
-    if (!hasSupport) unsupportedHypothesisIds.push(b.id);
   }
 
   const branches: ProofBranchWeight[] = [];
   let current: ProofBranchWeight | null = null;
   for (const b of markup.blocks) {
     const len = b.text.trim().length;
-    const startsBranch =
-      b.depth === 0 && (b.kind === 'question' || b.kind === 'hypothesis' || b.kind === 'open');
+    const startsBranch = b.depth === 0 && (b.kind === 'question' || b.kind === 'claim');
     if (startsBranch) {
       current = {
-        label: b.text.trim().slice(0, 48) || '(empty)',
+        label: b.text.trim().slice(0, 48) || `(${b.kind})`,
         kind: b.kind,
         blockId: b.id,
         charCount: len,
@@ -238,7 +233,7 @@ export function computeLocalStats(markup: ThinkerMarkupV2): DocumentStats {
     } else {
       if (!current) {
         current = {
-          label: b.text.trim().slice(0, 48) || '(opening)',
+          label: b.text.trim().slice(0, 48) || `(${b.kind})`,
           kind: b.kind,
           blockId: b.id,
           charCount: 0,
@@ -261,11 +256,11 @@ export function computeLocalStats(markup: ThinkerMarkupV2): DocumentStats {
     humanChars,
     editedAiChars,
     aiChars,
-    humanPct: pct(humanChars),
+    humanPct: totalChars === 0 ? 100 : pct(humanChars),
     editedAiPct: pct(editedAiChars),
     aiPct: pct(aiChars),
     countsByKind,
-    unsupportedHypothesisIds,
+    unsupportedClaimIds,
     branches,
   };
 }
@@ -273,14 +268,14 @@ export function computeLocalStats(markup: ThinkerMarkupV2): DocumentStats {
 export function exportCleanMarkdownLocal(
   title: string,
   subtitle: string,
-  markup: ThinkerMarkupV2,
+  markup: ThinkerMarkup,
 ): string {
   const lines: string[] = [];
   const citations = new Map<string, { index: number; title: string; url: string }>();
   let nextCitationIndex = 1;
 
   if (title.trim()) lines.push(`# ${title.trim()}`, '');
-  if (subtitle.trim()) lines.push(`> ${subtitle.trim()}`, '');
+  if (subtitle.trim()) lines.push(subtitle.trim(), '');
 
   for (const block of markup.blocks) {
     const body = block.text.trim();
@@ -306,7 +301,7 @@ export function exportCleanMarkdownLocal(
       if (refs.length > 0) citeSuffix = ` ${refs.join(' ')}`;
     }
 
-    const indent = '  '.repeat(block.depth);
+    const indent = block.depth > 0 ? '  '.repeat(block.depth - 1) : '';
     switch (block.kind) {
       case 'question':
         lines.push(
@@ -314,34 +309,17 @@ export function exportCleanMarkdownLocal(
           '',
         );
         break;
-      case 'hypothesis':
+      case 'claim':
         lines.push(
-          block.depth === 0
-            ? `**${body}**${citeSuffix}`
-            : `${indent}- **${body}**${citeSuffix}`,
+          block.depth === 0 ? `**${body}**${citeSuffix}` : `${indent}- ${body}${citeSuffix}`,
           '',
         );
         break;
-      case 'breakdown':
-        lines.push(
-          block.depth === 0 ? `### ${body}${citeSuffix}` : `${indent}- ${body}${citeSuffix}`,
-          '',
-        );
-        break;
-      case 'explanation':
-        lines.push(
-          block.depth === 0 ? `${body}${citeSuffix}` : `${indent}- ${body}${citeSuffix}`,
-          '',
-        );
-        break;
-      case 'evidence':
+      case 'fact':
         lines.push(
           block.depth === 0 ? `> ${body}${citeSuffix}` : `${indent}- ${body}${citeSuffix}`,
           '',
         );
-        break;
-      case 'open':
-        lines.push(`${indent}> [Open] ${body}${citeSuffix}`, '');
         break;
     }
   }
@@ -360,73 +338,51 @@ export function exportCleanMarkdownLocal(
 export function createStarterEssay(lang: 'zh' | 'en'): {
   title: string;
   subtitle: string;
-  markup: ThinkerMarkupV2;
+  markup: ThinkerMarkup;
 } {
   const now = new Date().toISOString();
   if (lang === 'en') {
     return {
-      title: 'Why Reasoning Tools Should Look Like Proofs, Not Word Processors',
-      subtitle: 'Scope: analytical writing aimed at truth-seeking, not literary prose.',
+      title: 'Three Atoms of Thinking: Fact, Claim, Question',
+      subtitle: 'Scope: rigorous thinking aimed at truth—both bottom-up induction and top-down deduction.',
       markup: {
-        schema: 'thinker-markup/v2',
+        schema: 'thinker-markup/v3',
         blocks: [
+          {
+            id: makeBlockId(),
+            kind: 'fact',
+            depth: 0,
+            text: 'In most real inquiries, people start with scattered observations, numbers, and anomalies rather than a fully formed thesis.',
+            origin: 'human',
+            updatedAt: now,
+          },
+          {
+            id: makeBlockId(),
+            kind: 'fact',
+            depth: 0,
+            text: 'Traditional heading/paragraph editors blur raw facts with unverified opinions inside the same fluent sentence.',
+            origin: 'human',
+            updatedAt: now,
+          },
+          {
+            id: makeBlockId(),
+            kind: 'claim',
+            depth: 0,
+            text: 'Check 2+ Facts above and click Induce to distill candidate Claims bottom-up; or focus any Claim and press ⌘⇧R to verify or find counterexamples via Norm.',
+            origin: 'human_edited_ai',
+            aiSource: {
+              originalText:
+                'By structurally decomposing reasoning into strictly typed atomic primitives, writers are empowered to seamlessly perform both inductive synthesis and deductive verification.',
+              workbenchKind: 'induction',
+              adoptedAt: now,
+            },
+            updatedAt: now,
+          },
           {
             id: makeBlockId(),
             kind: 'question',
             depth: 0,
-            text: 'Why do most AI-assisted documents read smoothly yet fail to survive basic scrutiny?',
-            origin: 'human',
-            updatedAt: now,
-          },
-          {
-            id: makeBlockId(),
-            kind: 'hypothesis',
-            depth: 0,
-            text: 'Heading/paragraph editors reward fluent phrasing over logical closure, and inline AI accelerates that failure.',
-            origin: 'human',
-            updatedAt: now,
-          },
-          {
-            id: makeBlockId(),
-            kind: 'breakdown',
-            depth: 1,
-            text: 'Split the failure into two parts: (1) unverified claims hide inside long paragraphs; (2) unanswered sub-questions get glossed over with transition sentences.',
-            origin: 'human',
-            updatedAt: now,
-          },
-          {
-            id: makeBlockId(),
-            kind: 'explanation',
-            depth: 1,
-            text: 'When every block must declare its logical role—Question, Hypothesis, Breakdown, Explanation, Evidence, or Open—a claim with zero evidence below it is immediately visible.',
-            origin: 'human_edited_ai',
-            aiSource: {
-              originalText:
-                'By structurally categorizing textual units into explicit argumentative primitives, writers are empowered to seamlessly diagnose evidentiary gaps across their manuscript.',
-              workbenchKind: 'deduction',
-              adoptedAt: now,
-            },
-            updatedAt: now,
-          },
-          {
-            id: makeBlockId(),
-            kind: 'evidence',
-            depth: 1,
-            text: 'Press ⌘⇧R on any Hypothesis above to fetch live empirical data via Norm web search and adopt grounded citations directly as Evidence nodes.',
-            origin: 'ai_adopted',
-            aiSource: {
-              originalText:
-                'Press ⌘⇧R on any Hypothesis above to fetch live empirical data via Norm web search and adopt grounded citations directly as Evidence nodes.',
-              workbenchKind: 'research',
-              adoptedAt: now,
-            },
-            updatedAt: now,
-          },
-          {
-            id: makeBlockId(),
-            kind: 'open',
-            depth: 0,
-            text: 'At what essay length does strict logical indentation stop helping and require a separate graph view?',
+            text: 'When does a single-column list of Facts, Claims, and Questions stop being enough for a complex investigation?',
             origin: 'human',
             updatedAt: now,
           },
@@ -436,68 +392,46 @@ export function createStarterEssay(lang: 'zh' | 'en'): {
   }
 
   return {
-    title: '为什么深度思考工具应该像做数学证明，而不是排版软件',
-    subtitle: '边界：只讨论以求真和论证为目标的思考写作，不讨论文学散文。',
+    title: '思考的三个原子：事实、判断、问题',
+    subtitle: '边界：面向求真的思考写作，原生支持自下而上的归纳与自上而下的演绎。',
     markup: {
-      schema: 'thinker-markup/v2',
+      schema: 'thinker-markup/v3',
       blocks: [
+        {
+          id: makeBlockId(),
+          kind: 'fact',
+          depth: 0,
+          text: '真实思考往往不是先有结论，而是先攒下一堆零散观察、数据和反常案例。',
+          origin: 'human',
+          updatedAt: now,
+        },
+        {
+          id: makeBlockId(),
+          kind: 'fact',
+          depth: 0,
+          text: '传统文档工具把事实与观点混在同一段流畅的文字里，未经核验的判断很难被一眼看穿。',
+          origin: 'human',
+          updatedAt: now,
+        },
+        {
+          id: makeBlockId(),
+          kind: 'claim',
+          depth: 0,
+          text: '只保留「事实 / 判断 / 问题」三类原子：勾选上方 2 条以上事实可一键归纳出候选判断，对着判断按 ⌘⇧R 可通过 Norm 联网查证或找反例。',
+          origin: 'human_edited_ai',
+          aiSource: {
+            originalText:
+              '通过将思维过程彻底解构为具备高度正交性的三元认知原语，创作者得以在自下而上的归纳提炼与自上而下的演绎求证之间实现无缝流转。',
+            workbenchKind: 'induction',
+            adoptedAt: now,
+          },
+          updatedAt: now,
+        },
         {
           id: makeBlockId(),
           kind: 'question',
           depth: 0,
-          text: '为什么用现有文档工具加 AI 插件写出来的文章，读起来很顺，细看却经不起推敲？',
-          origin: 'human',
-          updatedAt: now,
-        },
-        {
-          id: makeBlockId(),
-          kind: 'hypothesis',
-          depth: 0,
-          text: '传统「标题 + 正文」排版奖励修辞流畅而非逻辑闭合，行内 AI 续写把这种缺陷放大了。',
-          origin: 'human',
-          updatedAt: now,
-        },
-        {
-          id: makeBlockId(),
-          kind: 'breakdown',
-          depth: 1,
-          text: '具体拆成两个病灶：一是未经核验的判断藏在长段文字里看不见；二是没想明白的子问题被过渡句糊弄过去了。',
-          origin: 'human',
-          updatedAt: now,
-        },
-        {
-          id: makeBlockId(),
-          kind: 'explanation',
-          depth: 1,
-          text: '只保留「问题、猜想、拆解、解释、证据、开放」六类逻辑组件后，哪条猜想下面没有证据、哪个拆解没有收尾，一眼就能看清。',
-          origin: 'human_edited_ai',
-          aiSource: {
-            originalText:
-              '通过将文本单元显式抽象为具备严格逻辑语义的论证原语，创作者得以在写作过程中直观洞察论据缺失与逻辑断层，从而全面赋能深度思考。',
-            workbenchKind: 'deduction',
-            adoptedAt: now,
-          },
-          updatedAt: now,
-        },
-        {
-          id: makeBlockId(),
-          kind: 'evidence',
-          depth: 1,
-          text: '把光标停在上方任意一条猜想或问题上，按 ⌘⇧R 可通过 Norm 联网查证一手数据，再将核验结果采纳为带真实出处的证据节点。',
-          origin: 'ai_adopted',
-          aiSource: {
-            originalText:
-              '把光标停在上方任意一条猜想或问题上，按 ⌘⇧R 可通过 Norm 联网查证一手数据，再将核验结果采纳为带真实出处的证据节点。',
-            workbenchKind: 'research',
-            adoptedAt: now,
-          },
-          updatedAt: now,
-        },
-        {
-          id: makeBlockId(),
-          kind: 'open',
-          depth: 0,
-          text: '当论证超过多少步时，单栏缩进的证明视图会不够用，需要引入跨节点引用？',
+          text: '什么规模的思考，会让单栏的「事实 / 判断 / 问题」清单开始不够用？',
           origin: 'human',
           updatedAt: now,
         },

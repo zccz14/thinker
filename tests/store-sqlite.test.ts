@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { hashBlockText, HttpError } from '../src/http';
-import type { ThinkerMarkupV2 } from '../src/markup';
+import type { ThinkerMarkup } from '../src/markup';
 import {
   createDocument,
   deleteDocument,
@@ -16,8 +16,8 @@ import { createSqliteD1 } from './sqlite-d1';
 
 const WS_A = 'ws_hash_alpha_00000000000000000000000000000000000000000000000000';
 
-function makeMarkup(blocks: ThinkerMarkupV2['blocks']): ThinkerMarkupV2 {
-  return { schema: 'thinker-markup/v2', blocks };
+function makeMarkup(blocks: ThinkerMarkup['blocks']): ThinkerMarkup {
+  return { schema: 'thinker-markup/v3', blocks };
 }
 
 describe('D1 Store on real SQLite migrations', () => {
@@ -73,7 +73,7 @@ describe('D1 Store on real SQLite migrations', () => {
       markup: makeMarkup([
         {
           id: 'b_edit',
-          kind: 'explanation',
+          kind: 'claim',
           depth: 1,
           text: 'Short plain rewrite by the author replacing AI jargon completely.',
           origin: 'human_edited_ai',
@@ -136,9 +136,9 @@ describe('D1 Store on real SQLite migrations', () => {
   it('keeps deleted style samples dismissed on re-save and prunes reverted or removed blocks', async () => {
     const { db } = createSqliteD1();
     const now = new Date().toISOString();
-    const editedBlock: ThinkerMarkupV2['blocks'][number] = {
+    const editedBlock: ThinkerMarkup['blocks'][number] = {
       id: 'b_style',
-      kind: 'explanation',
+      kind: 'claim',
       depth: 1,
       text: 'Plain sentence written directly by the author after stripping AI fluff.',
       origin: 'human_edited_ai',
@@ -232,7 +232,7 @@ describe('D1 Store on real SQLite migrations', () => {
       markup: makeMarkup([
         {
           id: 'b_sample',
-          kind: 'explanation',
+          kind: 'claim',
           depth: 1,
           text: 'Sample human rewrite should not pollute real author style memory.',
           origin: 'human_edited_ai',
@@ -275,5 +275,31 @@ describe('D1 Store on real SQLite migrations', () => {
 
     expect(collected.length).toBe(6);
     expect(new Set(collected).size).toBe(6);
+  });
+
+  it('upgrades legacy thinker-markup/v2 rows stored in SQLite seamlessly to v3 on read', async () => {
+    const { db } = createSqliteD1();
+    const now = Date.now();
+    const legacyV2 = JSON.stringify({
+      schema: 'thinker-markup/v2',
+      blocks: [
+        { id: 'b_q', kind: 'question', depth: 0, text: 'Why?', origin: 'human', updatedAt: '' },
+        { id: 'b_h', kind: 'hypothesis', depth: 0, text: 'Because X.', origin: 'human', updatedAt: '' },
+        { id: 'b_e', kind: 'evidence', depth: 1, text: 'Data Y.', origin: 'human', updatedAt: '' },
+        { id: 'b_o', kind: 'open', depth: 0, text: 'What about Z?', origin: 'human', updatedAt: '' },
+      ],
+    });
+    await db
+      .prepare(
+        `INSERT INTO documents (id, workspace_hash, title, subtitle, markup_json, revision, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .bind('doc_legacy_v2', WS_A, 'Legacy V2', '', legacyV2, now, now)
+      .run();
+
+    const loaded = await getDocument(db, WS_A, 'doc_legacy_v2');
+    expect(loaded).not.toBeNull();
+    expect(loaded!.markup.schema).toBe('thinker-markup/v3');
+    expect(loaded!.markup.blocks.map((b) => b.kind)).toEqual(['question', 'claim', 'fact', 'question']);
   });
 });

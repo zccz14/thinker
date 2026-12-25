@@ -50,6 +50,9 @@ export interface DeductionBranchData {
 }
 
 export interface DeductionPayload {
+  mode?: 'deduction' | 'induction';
+  sourceFactIds?: string[];
+  sourceFactPreviews?: string[];
   coreTension: string;
   framingNote: string;
   branches: DeductionBranchData[];
@@ -214,7 +217,7 @@ export function HypothesisSelectCard({
         </div>
       </div>
 
-      {/* Expandable Deduction Details + Single Actions */}
+      {/* Expandable Reasoning Details + Single Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2">
         {hasDetails ? (
           <button
@@ -233,17 +236,10 @@ export function HypothesisSelectCard({
           <Button
             size="xs"
             variant="secondary"
-            onClick={() => onAdoptSingle(adoptText, 'hypothesis')}
+            onClick={() => onAdoptSingle(adoptText, 'claim')}
           >
             <ArrowDownToLine className="h-3 w-3" />
-            {t('adoptAsHypothesis')}
-          </Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            onClick={() => onAdoptSingle(adoptText, 'breakdown')}
-          >
-            {t('adoptAsBreakdown')}
+            {t('adoptAsClaim')}
           </Button>
           <Button size="xs" variant="ghost" onClick={() => onCopy(adoptText)}>
             {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
@@ -331,7 +327,7 @@ export function EvidenceSelectCard({
           : 'border-[var(--border)] hover:border-zinc-400 dark:hover:border-zinc-600',
       )}
     >
-      {/* Selectable Evidence Summary */}
+      {/* Selectable Fact Summary */}
       <div
         role="checkbox"
         aria-checked={selected}
@@ -424,7 +420,7 @@ export function EvidenceSelectCard({
             onClick={() => onAdoptSingle(adoptText, 'research', [citation])}
           >
             <ArrowDownToLine className="h-3 w-3" />
-            {t('adoptThisEvidence')}
+            {t('adoptThisFact')}
           </Button>
           <Button size="xs" variant="ghost" onClick={() => onCopy(adoptText)}>
             {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
@@ -432,7 +428,7 @@ export function EvidenceSelectCard({
         </div>
       </div>
 
-      {/* Deep Read Panel: Full Analysis + Raw Source Excerpt + Ready-to-Adopt Wording + Link */}
+      {/* Deep Read Panel */}
       {deepReadOpen && (
         <div className="space-y-2.5 rounded-lg border border-[var(--border)] bg-[var(--background)] p-3">
           {card.analysis && (

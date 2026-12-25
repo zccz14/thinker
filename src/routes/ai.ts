@@ -19,6 +19,7 @@ import {
 import {
   buildDeductionMessages,
   buildDialogueMessages,
+  buildInductionMessages,
   buildJsonRepairMessages,
   buildResearchSynthesisMessages,
   buildSearchPlanMessages,
@@ -28,6 +29,7 @@ import {
   sanitizeModelText,
   verifyEvidenceCards,
   type ContentLanguage,
+  type DeductionBranch,
   type DeductionPayload,
   type DialoguePayload,
   type ResearchPayload,
@@ -69,7 +71,7 @@ function findBlockOrThrow(blocks: ThinkerBlock[], blockId: string): ThinkerBlock
   const found = blocks.find((b) => b.id === blockId);
   if (!found) fail(404, 'block_not_found', `Block ${blockId} was not found in document`);
   if (!found.text.trim()) {
-    fail(400, 'block_empty', 'Write at least a short claim or question in this block first');
+    fail(400, 'block_empty', 'Write at least a short fact, claim, or question in this node first');
   }
   return found;
 }
@@ -83,6 +85,38 @@ function cleanStringList(raw: unknown, maxItems: number, maxItemChars: number): 
     if (cleaned) out.push(cleaned);
   }
   return out;
+}
+
+function normalizeCandidateBranches(
+  rawBranches: unknown,
+  lang: ContentLanguage,
+): DeductionBranch[] {
+  if (!Array.isArray(rawBranches)) return [];
+  return rawBranches
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((b) => {
+      const hypothesis = sanitizeModelText(b.hypothesis, 220);
+      const candidateSnippet = sanitizeModelText(b.candidateSnippet, 280) || hypothesis;
+      return { raw: b, hypothesis, candidateSnippet };
+    })
+    .filter((item) => item.hypothesis.length > 0 || item.candidateSnippet.length > 0)
+    .slice(0, 5)
+    .map(({ raw: b, hypothesis, candidateSnippet }, idx) => ({
+      // Server always enforces deterministic unique branch IDs to prevent duplicate React keys/selection collisions
+      id: `br_${idx + 1}`,
+      axis:
+        sanitizeModelText(b.axis, 40) ||
+        (lang === 'zh'
+          ? `维度 ${String.fromCharCode(65 + idx)}`
+          : `Axis ${String.fromCharCode(65 + idx)}`),
+      title: sanitizeModelText(b.title, 80) || `Claim ${idx + 1}`,
+      hypothesis: hypothesis || candidateSnippet,
+      reasoningChain: cleanStringList(b.reasoningChain, 4, 140),
+      assumptions: cleanStringList(b.assumptions, 3, 120),
+      blindSpot: sanitizeModelText(b.blindSpot, 180),
+      falsificationTest: sanitizeModelText(b.falsificationTest, 180),
+      candidateSnippet,
+    }));
 }
 
 async function parseStructuredOrRepair(options: {
@@ -138,6 +172,21 @@ async function parseStructuredOrRepair(options: {
     options.lang === 'zh'
       ? '模型输出了未完成、空字段或非结构化的推理过程，未写入侧栏。请重试或切换更稳定的模型。'
       : 'Model returned incomplete, empty, or unstructured output instead of a valid result. Please retry or switch models.',
+  );
+}
+
+const BRANCH_SCHEMA_HINT =
+  '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "axis": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}';
+
+function hasUsableBranch(p: Record<string, unknown>): boolean {
+  return (
+    Array.isArray(p.branches) &&
+    p.branches.some(
+      (item) =>
+        Boolean(item && typeof item === 'object') &&
+        (sanitizeModelText((item as Record<string, unknown>).hypothesis, 220).length > 0 ||
+          sanitizeModelText((item as Record<string, unknown>).candidateSnippet, 280).length > 0),
+    )
   );
 }
 
@@ -271,13 +320,13 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       } else if (collectedSources.length === 0) {
         searchWarning =
           lang === 'zh'
-            ? '联网检索未返回任何可验证来源；下方仅为离线证伪分析，不可直接作为事实证据采纳。'
-            : 'Live search returned no verifiable sources; showing offline falsification analysis only (not adoptable as empirical evidence).';
+            ? '联网检索未返回任何可验证来源；下方仅为离线证伪分析，不可直接作为事实采纳。'
+            : 'Live search returned no verifiable sources; showing offline falsification analysis only (not adoptable as empirical facts).';
       }
     } else {
       searchWarning =
         lang === 'zh'
-          ? '你的 Norm 密钥当前未开通 deepseek-search 或 openai-search 上游，本次仅提供未联网的证伪分析与检索建议；可在 norm.ntnl.io 启用搜索上游后重新求证。'
+          ? '你的 Norm 密钥当前未开通 deepseek-search 或 openai-search 上游，本次仅提供未联网的证伪分析与检索建议；可在 norm.ntnl.io 启用搜索上游后重新查证。'
           : 'No deepseek-search or openai-search upstream is enabled on your Norm key yet; showing offline falsification analysis only. Enable a search model on norm.ntnl.io for live citations.';
     }
 
@@ -437,60 +486,27 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       apiKey,
       model,
       rawContent: res.content,
-      schemaHint:
-        '{"coreTension": string, "framingNote": string, "branches": [{"id": string, "axis": string, "title": string, "hypothesis": string, "reasoningChain": string[], "assumptions": string[], "blindSpot": string, "falsificationTest": string, "candidateSnippet": string}], "missingVariables": string[]}',
+      schemaHint: BRANCH_SCHEMA_HINT,
       lang,
       sessionId: `${documentId}:${blockId}`,
       fetcher,
-      validate: (p) =>
-        Array.isArray(p.branches) &&
-        p.branches.some(
-          (item) =>
-            Boolean(item && typeof item === 'object') &&
-            (sanitizeModelText((item as Record<string, unknown>).hypothesis, 220).length > 0 ||
-              sanitizeModelText((item as Record<string, unknown>).candidateSnippet, 280).length > 0),
-        ),
+      validate: hasUsableBranch,
     });
 
     const parsed = structured.parsed;
-    const rawBranches = Array.isArray(parsed.branches) ? parsed.branches : [];
-    const branches = rawBranches
-      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-      .map((b) => {
-        const hypothesis = sanitizeModelText(b.hypothesis, 220);
-        const candidateSnippet = sanitizeModelText(b.candidateSnippet, 280) || hypothesis;
-        return { raw: b, hypothesis, candidateSnippet };
-      })
-      .filter((item) => item.hypothesis.length > 0 || item.candidateSnippet.length > 0)
-      .slice(0, 5)
-      .map(({ raw: b, hypothesis, candidateSnippet }, idx) => ({
-        // Server always enforces deterministic unique branch IDs to prevent duplicate React keys/selection collisions
-        id: `br_${idx + 1}`,
-        axis:
-          sanitizeModelText(b.axis, 40) ||
-          (lang === 'zh'
-            ? `维度 ${String.fromCharCode(65 + idx)}`
-            : `Axis ${String.fromCharCode(65 + idx)}`),
-        title: sanitizeModelText(b.title, 80) || `Branch ${idx + 1}`,
-        hypothesis: hypothesis || candidateSnippet,
-        reasoningChain: cleanStringList(b.reasoningChain, 4, 140),
-        assumptions: cleanStringList(b.assumptions, 3, 120),
-        blindSpot: sanitizeModelText(b.blindSpot, 180),
-        falsificationTest: sanitizeModelText(b.falsificationTest, 180),
-        candidateSnippet,
-      }));
-
+    const branches = normalizeCandidateBranches(parsed.branches, lang);
     if (branches.length === 0) {
       fail(
         502,
         'model_invalid_structured_output',
         lang === 'zh'
-          ? '模型未返回有效候选猜想分支，请重试或切换模型。'
-          : 'Model returned no usable deduction branches. Please retry or switch models.',
+          ? '模型未返回有效候选判断分支，请重试或切换模型。'
+          : 'Model returned no usable candidate claims. Please retry or switch models.',
       );
     }
 
     const payload: DeductionPayload = {
+      mode: 'deduction',
       coreTension: sanitizeModelText(parsed.coreTension, 220),
       framingNote: sanitizeModelText(parsed.framingNote, 200),
       branches,
@@ -503,6 +519,149 @@ export function createAiRoutes(options: AiRouteOptions = {}) {
       blockTextHash,
       kind: 'deduction',
       prompt: userPrompt || block.text.slice(0, 280),
+      payload,
+      model: res.model,
+      costNanos: res.costNanos + structured.extraCostNanos,
+    });
+
+    return c.json({ entry });
+  });
+
+  ai.post('/ai/induce', async (c) => {
+    const workspaceHash = await requireWorkspaceHash(c.req.raw);
+    const apiKey = requireNormApiKey(c.req.raw);
+    const body = await readJsonBody<{
+      documentId?: unknown;
+      blockIds?: unknown;
+      model?: unknown;
+      userPrompt?: unknown;
+      lang?: unknown;
+      title?: unknown;
+      subtitle?: unknown;
+      markup?: unknown;
+    }>(c.req.raw, MAX_JSON_BODY_BYTES);
+
+    const documentId = typeof body.documentId === 'string' ? body.documentId.trim() : '';
+    const model = typeof body.model === 'string' ? body.model.trim() : '';
+    const uiLang = readLang(body.lang);
+    const userPrompt =
+      typeof body.userPrompt === 'string' ? body.userPrompt.trim().slice(0, 1200) : '';
+
+    if (!documentId) fail(400, 'document_required', 'documentId is required');
+    if (!model) fail(400, 'model_required', 'Select a Norm chat model in Settings first');
+
+    const rawIds = Array.isArray(body.blockIds)
+      ? body.blockIds
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => id.trim())
+          .filter((id) => id.length > 0)
+      : [];
+    const uniqueIds = Array.from(new Set(rawIds));
+    if (uniqueIds.length < 2) {
+      fail(
+        400,
+        'induction_requires_multiple_facts',
+        'Select at least 2 non-empty facts to run bottom-up induction',
+      );
+    }
+    if (uniqueIds.length > 20) {
+      fail(400, 'too_many_selected_facts', 'Select at most 20 facts per induction run');
+    }
+
+    const storedDoc = await getDocument(c.env.DB, workspaceHash, documentId);
+    if (!storedDoc) fail(404, 'document_not_found', 'Document not found');
+
+    const markup = body.markup ? parseMarkup(body.markup) : storedDoc.markup;
+    const title = readOptionalTitle(body.title, storedDoc.title);
+    const subtitle = readOptionalSubtitle(body.subtitle, storedDoc.subtitle);
+
+    const idSet = new Set(uniqueIds);
+    for (const id of uniqueIds) {
+      findBlockOrThrow(markup.blocks, id);
+    }
+    const selectedBlocks = markup.blocks.filter((b) => idSet.has(b.id));
+    const orderedIds = selectedBlocks.map((b) => b.id);
+    const combinedText = selectedBlocks.map((b) => b.text.trim()).join('\n');
+    const blockTextHash = hashBlockText(
+      selectedBlocks.map((b) => `${b.id}:${b.text.trim()}`).join('\n'),
+    );
+
+    const lang = detectContentLanguage({
+      targetText: combinedText,
+      userInput: userPrompt,
+      title,
+      subtitle,
+      blocks: markup.blocks,
+      fallback: uiLang,
+    });
+    const styleSamples = await listStyleSamples(c.env.DB, workspaceHash, 6);
+
+    const messages = buildInductionMessages({
+      title,
+      subtitle,
+      selectedBlocks,
+      markup,
+      userPrompt,
+      styleSamples,
+      lang,
+    });
+
+    const base = normBase(c.env);
+    const sessionId = `${documentId}:induce:${orderedIds[0]}`;
+    const res = await normRespond(
+      base,
+      apiKey,
+      {
+        model,
+        messages,
+        temperature: 0.35,
+        maxTokens: 3800,
+        jsonMode: true,
+        sessionId,
+      },
+      fetcher,
+    );
+
+    const structured = await parseStructuredOrRepair({
+      base,
+      apiKey,
+      model,
+      rawContent: res.content,
+      schemaHint: BRANCH_SCHEMA_HINT,
+      lang,
+      sessionId,
+      fetcher,
+      validate: hasUsableBranch,
+    });
+
+    const parsed = structured.parsed;
+    const branches = normalizeCandidateBranches(parsed.branches, lang);
+    if (branches.length === 0) {
+      fail(
+        502,
+        'model_invalid_structured_output',
+        lang === 'zh'
+          ? '模型未从所选事实中返回有效候选判断，请重试或切换模型。'
+          : 'Model returned no usable induced claims from the selected facts. Please retry or switch models.',
+      );
+    }
+
+    const payload: DeductionPayload = {
+      mode: 'induction',
+      sourceFactIds: orderedIds,
+      sourceFactPreviews: selectedBlocks.map((b) => b.text.trim().slice(0, 90)),
+      coreTension: sanitizeModelText(parsed.coreTension, 220),
+      framingNote: sanitizeModelText(parsed.framingNote, 200),
+      branches,
+      missingVariables: cleanStringList(parsed.missingVariables, 3, 140),
+    };
+
+    const entry = await saveWorkbenchEntry(c.env.DB, workspaceHash, {
+      documentId,
+      blockId: orderedIds[0],
+      blockTextHash,
+      kind: 'deduction',
+      prompt: userPrompt || `Induce from ${orderedIds.length} facts`,
       payload,
       model: res.model,
       costNanos: res.costNanos + structured.extraCostNanos,

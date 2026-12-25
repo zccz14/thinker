@@ -1,22 +1,19 @@
 import { fail } from './http';
 
 /**
- * thinker-markup/v2 — Proof-Oriented Logical Primitives.
- * Strips away typographical structuralism (H1/H2/H3/paragraph) and models an essay
- * strictly as a chain of logical proof steps.
+ * thinker-markup/v3 — Three First-Principles Thinking Atoms.
+ * Strips away typographical structuralism and heavy editorial taxonomies.
+ * Every node is strictly one of three universal primitives:
+ *   - fact     (事实): observation, sample, empirical data, or primary case
+ *   - claim    (判断): induced pattern, hypothesis, causal mechanism, or sub-argument
+ *   - question (问题): confusion, contradiction, or unresolved open problem
  */
-export type BlockKind =
-  | 'question'
-  | 'hypothesis'
-  | 'breakdown'
-  | 'explanation'
-  | 'evidence'
-  | 'open';
+export type BlockKind = 'fact' | 'claim' | 'question';
 
 export type BlockDepth = 0 | 1 | 2;
 
 export type BlockOrigin = 'human' | 'ai_adopted' | 'human_edited_ai';
-export type WorkbenchKind = 'research' | 'deduction' | 'dialogue';
+export type WorkbenchKind = 'research' | 'deduction' | 'induction' | 'dialogue';
 
 export const MAX_TITLE_CHARS = 200;
 export const MAX_SUBTITLE_CHARS = 500;
@@ -46,12 +43,12 @@ export interface ThinkerBlock {
   updatedAt: string;
 }
 
-export interface ThinkerMarkupV2 {
-  schema: 'thinker-markup/v2';
+export interface ThinkerMarkupV3 {
+  schema: 'thinker-markup/v3';
   blocks: ThinkerBlock[];
 }
 
-export type ThinkerMarkup = ThinkerMarkupV2;
+export type ThinkerMarkup = ThinkerMarkupV3;
 
 export interface ProofBranchWeight {
   label: string;
@@ -72,7 +69,7 @@ export interface DocumentStats {
   editedAiPct: number;
   aiPct: number;
   countsByKind: Record<BlockKind, number>;
-  unsupportedHypothesisIds: string[];
+  unsupportedClaimIds: string[];
   branches: ProofBranchWeight[];
 }
 
@@ -82,18 +79,16 @@ export interface ExtractedStyleEdit {
   humanText: string;
 }
 
-export const BLOCK_KINDS: readonly BlockKind[] = [
-  'question',
-  'hypothesis',
-  'breakdown',
-  'explanation',
-  'evidence',
-  'open',
-];
+export const BLOCK_KINDS: readonly BlockKind[] = ['fact', 'claim', 'question'];
 
 const VALID_KINDS = new Set<BlockKind>(BLOCK_KINDS);
 const VALID_ORIGINS = new Set<BlockOrigin>(['human', 'ai_adopted', 'human_edited_ai']);
-const VALID_WORKBENCH_KINDS = new Set<WorkbenchKind>(['research', 'deduction', 'dialogue']);
+const VALID_WORKBENCH_KINDS = new Set<WorkbenchKind>([
+  'research',
+  'deduction',
+  'induction',
+  'dialogue',
+]);
 
 /**
  * Validate and normalize an external citation URL.
@@ -141,44 +136,69 @@ function mapLegacyV1Kind(raw: unknown): BlockKind {
   switch (raw) {
     case 'question':
       return 'question';
+    case 'quote':
+      return 'fact';
     case 'hypothesis':
-      return 'hypothesis';
     case 'h1':
     case 'h2':
     case 'h3':
-      return 'breakdown';
-    case 'quote':
-      return 'evidence';
     case 'list_item':
     case 'paragraph':
     default:
-      return 'explanation';
+      return 'claim';
+  }
+}
+
+function mapLegacyV2Kind(raw: unknown): BlockKind {
+  switch (raw) {
+    case 'evidence':
+      return 'fact';
+    case 'question':
+    case 'open':
+      return 'question';
+    case 'hypothesis':
+    case 'breakdown':
+    case 'explanation':
+    default:
+      return 'claim';
   }
 }
 
 /**
- * Upgrades legacy thinker-markup/v1 rows stored in D1 to v2 on read,
- * filtering any unsafe legacy citation URLs rather than failing read.
+ * Upgrades legacy thinker-markup/v1 and thinker-markup/v2 rows stored in D1 to v3 on read,
+ * preserving every block's text, provenance, citations, and depth without data loss.
  */
-export function upgradeStoredMarkup(raw: unknown): ThinkerMarkupV2 {
-  if (
-    raw &&
-    typeof raw === 'object' &&
-    !Array.isArray(raw) &&
-    (raw as Record<string, unknown>).schema === 'thinker-markup/v1'
-  ) {
-    const legacy = raw as { blocks?: Array<Record<string, unknown>> };
-    const converted = {
-      schema: 'thinker-markup/v2',
-      blocks: Array.isArray(legacy.blocks)
-        ? legacy.blocks.map((b) => ({
-            ...b,
-            kind: mapLegacyV1Kind(b.kind),
-            depth: b.kind === 'list_item' ? 1 : 0,
-          }))
-        : [],
-    };
-    return parseMarkup(converted, { strictUrls: false });
+export function upgradeStoredMarkup(raw: unknown): ThinkerMarkupV3 {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const schema = (raw as Record<string, unknown>).schema;
+    if (schema === 'thinker-markup/v1') {
+      const legacy = raw as { blocks?: Array<Record<string, unknown>> };
+      const converted = {
+        schema: 'thinker-markup/v3',
+        blocks: Array.isArray(legacy.blocks)
+          ? legacy.blocks.map((b) => ({
+              ...b,
+              kind: mapLegacyV1Kind(b.kind),
+              depth: b.kind === 'list_item' ? 1 : 0,
+            }))
+          : [],
+      };
+      return parseMarkup(converted, { strictUrls: false });
+    }
+    if (schema === 'thinker-markup/v2') {
+      const legacy = raw as { blocks?: Array<Record<string, unknown>> };
+      const converted = {
+        schema: 'thinker-markup/v3',
+        blocks: Array.isArray(legacy.blocks)
+          ? legacy.blocks.map((b) => ({
+              ...b,
+              kind: mapLegacyV2Kind(b.kind),
+              depth: clampDepth(b.depth),
+            }))
+          : [],
+      };
+      return parseMarkup(converted, { strictUrls: false });
+    }
   }
   return parseMarkup(raw, { strictUrls: false });
 }
@@ -186,21 +206,21 @@ export function upgradeStoredMarkup(raw: unknown): ThinkerMarkupV2 {
 export function parseMarkup(
   input: unknown,
   options: { strictUrls?: boolean } = {},
-): ThinkerMarkupV2 {
+): ThinkerMarkupV3 {
   const strictUrls = options.strictUrls !== false;
 
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    fail(400, 'invalid_markup', 'Markup must be a ThinkerMarkupV2 object');
+    fail(400, 'invalid_markup', 'Markup must be a ThinkerMarkupV3 object');
   }
   const obj = input as Record<string, unknown>;
-  if (obj.schema !== 'thinker-markup/v2') {
-    fail(400, 'invalid_markup_schema', 'Markup schema must be "thinker-markup/v2"');
+  if (obj.schema !== 'thinker-markup/v3') {
+    fail(400, 'invalid_markup_schema', 'Markup schema must be "thinker-markup/v3"');
   }
   if (!Array.isArray(obj.blocks)) {
     fail(400, 'invalid_markup_blocks', 'Markup blocks must be an array');
   }
   if (obj.blocks.length > MAX_BLOCKS) {
-    fail(400, 'too_many_blocks', `A single proof may contain at most ${MAX_BLOCKS} logical nodes in V1`);
+    fail(400, 'too_many_blocks', `A single proof may contain at most ${MAX_BLOCKS} nodes in V1`);
   }
 
   const seenIds = new Set<string>();
@@ -223,7 +243,7 @@ export function parseMarkup(
       fail(
         400,
         'invalid_block_kind',
-        `Unsupported logical component kind: ${String(b.kind)}. Expected one of: ${BLOCK_KINDS.join(', ')}`,
+        `Unsupported atom kind: ${String(b.kind)}. Expected one of: ${BLOCK_KINDS.join(', ')}`,
       );
     }
 
@@ -231,7 +251,7 @@ export function parseMarkup(
 
     const text = typeof b.text === 'string' ? b.text : '';
     if (text.length > MAX_BLOCK_CHARS) {
-      fail(400, 'block_too_long', `A single logical node cannot exceed ${MAX_BLOCK_CHARS} characters`);
+      fail(400, 'block_too_long', `A single node cannot exceed ${MAX_BLOCK_CHARS} characters`);
     }
 
     let origin = b.origin as BlockOrigin;
@@ -321,18 +341,18 @@ export function parseMarkup(
     });
   }
 
-  return { schema: 'thinker-markup/v2', blocks };
+  return { schema: 'thinker-markup/v3', blocks };
 }
 
 /**
- * Renders thinker-markup/v2 proof nodes into clean, plain Markdown.
- * Strips all internal human/AI provenance metadata; collects verified http(s) URLs
- * into a clean reference list and keeps unresolved open problems explicit.
+ * Renders thinker-markup/v3 atoms into clean, plain Markdown.
+ * Strips all internal human/AI provenance metadata and collects verified http(s) URLs
+ * into a clean reference list.
  */
 export function exportCleanMarkdown(
   title: string,
   subtitle: string,
-  markup: ThinkerMarkupV2,
+  markup: ThinkerMarkupV3,
 ): string {
   const lines: string[] = [];
   const cleanTitle = title.trim();
@@ -355,7 +375,6 @@ export function exportCleanMarkdown(
       }
       refs.push(`[${existing.index}]`);
     }
-    // Space-separated references prevent `[1][2]` from being parsed as a single Markdown link
     return refs.length > 0 ? ` ${refs.join(' ')}` : '';
   };
 
@@ -373,36 +392,19 @@ export function exportCleanMarkdown(
           lines.push(`${indent}- **Q:** ${body}${citeSuffix}`, '');
         }
         break;
-      case 'hypothesis':
+      case 'claim':
         if (block.depth === 0) {
           lines.push(`**${body}**${citeSuffix}`, '');
         } else {
-          lines.push(`${indent}- **${body}**${citeSuffix}`, '');
-        }
-        break;
-      case 'breakdown':
-        if (block.depth === 0) {
-          lines.push(`### ${body}${citeSuffix}`, '');
-        } else {
           lines.push(`${indent}- ${body}${citeSuffix}`, '');
         }
         break;
-      case 'explanation':
-        if (block.depth === 0) {
-          lines.push(`${body}${citeSuffix}`, '');
-        } else {
-          lines.push(`${indent}- ${body}${citeSuffix}`, '');
-        }
-        break;
-      case 'evidence':
+      case 'fact':
         if (block.depth === 0) {
           lines.push(`> ${body}${citeSuffix}`, '');
         } else {
           lines.push(`${indent}- ${body}${citeSuffix}`, '');
         }
-        break;
-      case 'open':
-        lines.push(`${indent}> [Open] ${body}${citeSuffix}`, '');
         break;
     }
   }
@@ -418,19 +420,54 @@ export function exportCleanMarkdown(
   return `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`;
 }
 
-export function computeDocumentStats(markup: ThinkerMarkupV2): DocumentStats {
+/**
+ * Checks whether a claim has grounding facts either:
+ * - deductively (facts following the claim within its local scope), OR
+ * - inductively (preceding facts in the same contiguous run before this claim).
+ */
+function claimHasGroundingFacts(blocks: ThinkerBlock[], index: number): boolean {
+  const claim = blocks[index];
+
+  // Top-down deduction: look forward within claim's local scope
+  for (let j = index + 1; j < blocks.length; j += 1) {
+    const next = blocks[j];
+    const endsScope =
+      next.depth <= claim.depth && (next.kind === 'question' || next.kind === 'claim');
+    if (endsScope) break;
+    if (next.kind === 'fact' && next.text.trim().length > 0) {
+      return true;
+    }
+  }
+
+  // Bottom-up induction: look backward for immediately preceding facts not separated by a question
+  for (let j = index - 1; j >= 0; j -= 1) {
+    const prev = blocks[j];
+    if (prev.kind === 'question') break;
+    if (prev.kind === 'fact' && prev.text.trim().length > 0 && prev.depth >= claim.depth) {
+      return true;
+    }
+    if (
+      prev.kind === 'claim' &&
+      prev.depth <= claim.depth &&
+      prev.aiSource?.workbenchKind !== 'induction'
+    ) {
+      break;
+    }
+  }
+
+  return false;
+}
+
+export function computeDocumentStats(markup: ThinkerMarkupV3): DocumentStats {
   let totalChars = 0;
   let humanChars = 0;
   let editedAiChars = 0;
   let aiChars = 0;
 
   const countsByKind: Record<BlockKind, number> = {
+    fact: 0,
+    claim: 0,
     question: 0,
-    hypothesis: 0,
-    breakdown: 0,
-    explanation: 0,
-    evidence: 0,
-    open: 0,
   };
 
   const branches: Array<{
@@ -448,7 +485,7 @@ export function computeDocumentStats(markup: ThinkerMarkupV2): DocumentStats {
     blockCount: number;
   } | null = null;
 
-  const unsupportedHypothesisIds: string[] = [];
+  const unsupportedClaimIds: string[] = [];
 
   for (let i = 0; i < markup.blocks.length; i += 1) {
     const block = markup.blocks[i];
@@ -460,30 +497,12 @@ export function computeDocumentStats(markup: ThinkerMarkupV2): DocumentStats {
     else if (block.origin === 'human_edited_ai') editedAiChars += chars;
     else aiChars += chars;
 
-    // A hypothesis is supported only by evidence inside its own logical scope,
-    // stopping at the next peer/outer branch boundary (question, hypothesis, breakdown, open).
-    if (block.kind === 'hypothesis' && chars > 0) {
-      let hasEvidence = false;
-      for (let j = i + 1; j < markup.blocks.length; j += 1) {
-        const next = markup.blocks[j];
-        const endsScope =
-          next.depth <= block.depth &&
-          (next.kind === 'question' ||
-            next.kind === 'hypothesis' ||
-            next.kind === 'breakdown' ||
-            next.kind === 'open');
-        if (endsScope) break;
-        if (next.kind === 'evidence' && next.text.trim().length > 0) {
-          hasEvidence = true;
-          break;
-        }
-      }
-      if (!hasEvidence) unsupportedHypothesisIds.push(block.id);
+    if (block.kind === 'claim' && chars > 0 && !claimHasGroundingFacts(markup.blocks, i)) {
+      unsupportedClaimIds.push(block.id);
     }
 
     const startsBranch =
-      block.depth === 0 &&
-      (block.kind === 'question' || block.kind === 'hypothesis' || block.kind === 'breakdown');
+      block.depth === 0 && (block.kind === 'question' || block.kind === 'claim');
 
     if (startsBranch) {
       if (currentBranch) branches.push(currentBranch);
@@ -524,7 +543,7 @@ export function computeDocumentStats(markup: ThinkerMarkupV2): DocumentStats {
     editedAiPct: pct(editedAiChars),
     aiPct: pct(aiChars),
     countsByKind,
-    unsupportedHypothesisIds,
+    unsupportedClaimIds,
     branches: branches.map((b) => ({
       ...b,
       sharePct: totalChars === 0 ? 0 : Math.round((b.charCount / totalChars) * 100),
@@ -532,7 +551,7 @@ export function computeDocumentStats(markup: ThinkerMarkupV2): DocumentStats {
   };
 }
 
-export function extractStyleEdits(markup: ThinkerMarkupV2): ExtractedStyleEdit[] {
+export function extractStyleEdits(markup: ThinkerMarkupV3): ExtractedStyleEdit[] {
   const edits: ExtractedStyleEdit[] = [];
   for (const block of markup.blocks) {
     if (
