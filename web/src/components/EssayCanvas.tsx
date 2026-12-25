@@ -19,6 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import type { FocusRestoreRequest } from '../lib/history';
 import { useI18n, type DictKey } from '../lib/i18n';
 import {
   BLOCK_KINDS,
@@ -32,26 +33,39 @@ import {
 } from '../lib/markup';
 import { Button, Dialog, Select, cn } from './ui/primitives';
 
+export interface TextEditMeta {
+  selectionStart: number;
+  selectionEnd: number;
+  isComposing: boolean;
+}
+
 function AutoResizeTextarea({
   value,
   onChange,
   onKeyDown,
   onFocus,
+  onBlur,
   placeholder,
   maxLength,
   className,
   textareaRef,
+  dataField,
+  dataBlockId,
 }: {
   value: string;
-  onChange: (val: string) => void;
+  onChange: (val: string, meta: TextEditMeta) => void;
   onKeyDown?: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
   onFocus?: () => void;
+  onBlur?: () => void;
   placeholder?: string;
   maxLength?: number;
   className?: string;
   textareaRef?: (el: HTMLTextAreaElement | null) => void;
+  dataField?: 'title' | 'subtitle';
+  dataBlockId?: string;
 }) {
   const localRef = useRef<HTMLTextAreaElement | null>(null);
+  const composingRef = useRef(false);
 
   const resize = () => {
     const el = localRef.current;
@@ -78,11 +92,26 @@ function AutoResizeTextarea({
         localRef.current = el;
         textareaRef?.(el);
       }}
+      data-thinker-field={dataField}
+      data-thinker-block-id={dataBlockId}
       rows={1}
       value={value}
-      onChange={(e) => onChange(e.target.value)}
+      onCompositionStart={() => {
+        composingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        composingRef.current = false;
+      }}
+      onChange={(e) =>
+        onChange(e.target.value, {
+          selectionStart: e.target.selectionStart ?? e.target.value.length,
+          selectionEnd: e.target.selectionEnd ?? e.target.value.length,
+          isComposing: composingRef.current,
+        })
+      }
       onKeyDown={onKeyDown}
       onFocus={onFocus}
+      onBlur={onBlur}
       placeholder={placeholder}
       maxLength={maxLength}
       className={cn(
@@ -120,6 +149,7 @@ export function EssayCanvas({
   subtitle,
   blocks,
   focusedBlockId,
+  focusRequest,
   selectedFactIds,
   highlightedBlockIds,
   scrollTargetBlockId,
@@ -131,33 +161,47 @@ export function EssayCanvas({
   onClearSelectedFacts,
   onSummonInduction,
   onUpdateBlockText,
+  onConvertBlockKindAndText,
   onUpdateBlockKind,
   onUpdateBlockDepth,
   onMoveBlock,
   onInsertBlockBelow,
   onDeleteBlock,
+  onUndo,
+  onRedo,
+  onSealHistory,
   onSummonWorkbench,
 }: {
   title: string;
   subtitle: string;
   blocks: ThinkerBlock[];
   focusedBlockId: string | null;
+  focusRequest: FocusRestoreRequest | null;
   selectedFactIds: Set<string>;
   highlightedBlockIds: Set<string>;
   scrollTargetBlockId: string | null;
   workbenchCountByBlock: Map<string, number>;
-  onChangeTitle: (val: string) => void;
-  onChangeSubtitle: (val: string) => void;
+  onChangeTitle: (val: string, meta: TextEditMeta) => void;
+  onChangeSubtitle: (val: string, meta: TextEditMeta) => void;
   onFocusBlock: (blockId: string) => void;
   onToggleSelectFact: (blockId: string) => void;
   onClearSelectedFacts: () => void;
   onSummonInduction: (autoRun: boolean) => void;
-  onUpdateBlockText: (blockId: string, text: string) => void;
+  onUpdateBlockText: (blockId: string, text: string, meta: TextEditMeta) => void;
+  onConvertBlockKindAndText: (
+    blockId: string,
+    kind: BlockKind,
+    text: string,
+    meta: TextEditMeta,
+  ) => void;
   onUpdateBlockKind: (blockId: string, kind: BlockKind) => void;
   onUpdateBlockDepth: (blockId: string, depth: BlockDepth) => void;
   onMoveBlock: (blockId: string, direction: 'up' | 'down') => void;
   onInsertBlockBelow: (afterBlockId: string, kind?: BlockKind, depth?: BlockDepth) => string;
   onDeleteBlock: (blockId: string) => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onSealHistory: () => void;
   onSummonWorkbench: (
     blockId: string,
     preferredTab?: 'deduction' | 'research',
@@ -165,10 +209,31 @@ export function EssayCanvas({
   ) => void;
 }) {
   const { t } = useI18n();
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const titleRef = useRef<HTMLTextAreaElement | null>(null);
+  const subtitleRef = useRef<HTMLTextAreaElement | null>(null);
   const blockRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const lastFocusSeqRef = useRef<number>(0);
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null);
   const [inspectBlock, setInspectBlock] = useState<ThinkerBlock | null>(null);
+
+  useEffect(() => {
+    const root = canvasRef.current;
+    if (!root) return;
+    const onBeforeInput = (e: Event) => {
+      const ie = e as InputEvent;
+      if (ie.inputType === 'historyUndo') {
+        e.preventDefault();
+        onUndo();
+      } else if (ie.inputType === 'historyRedo') {
+        e.preventDefault();
+        onRedo();
+      }
+    };
+    root.addEventListener('beforeinput', onBeforeInput);
+    return () => root.removeEventListener('beforeinput', onBeforeInput);
+  }, [onUndo, onRedo]);
 
   useEffect(() => {
     if (!pendingFocusId) return;
@@ -181,6 +246,25 @@ export function EssayCanvas({
     }
   }, [pendingFocusId, blocks]);
 
+  useLayoutEffect(() => {
+    if (!focusRequest || focusRequest.seq === lastFocusSeqRef.current) return;
+    const el =
+      focusRequest.target === 'title'
+        ? titleRef.current
+        : focusRequest.target === 'subtitle'
+          ? subtitleRef.current
+          : focusRequest.blockId
+            ? blockRefs.current.get(focusRequest.blockId) ?? null
+            : null;
+    if (!el) return;
+    lastFocusSeqRef.current = focusRequest.seq;
+    el.focus();
+    const maxLen = el.value.length;
+    const start = Math.max(0, Math.min(maxLen, focusRequest.selectionStart ?? maxLen));
+    const end = Math.max(start, Math.min(maxLen, focusRequest.selectionEnd ?? start));
+    el.setSelectionRange(start, end);
+  }, [focusRequest, blocks, title, subtitle]);
+
   useEffect(() => {
     if (!scrollTargetBlockId) return;
     const row = rowRefs.current.get(scrollTargetBlockId);
@@ -192,7 +276,7 @@ export function EssayCanvas({
     label: t(`kind_${k}` as DictKey),
   }));
 
-  function handleSmartTextChange(block: ThinkerBlock, nextVal: string) {
+  function handleSmartTextChange(block: ThinkerBlock, nextVal: string, meta: TextEditMeta) {
     const triggers: Array<[string[], BlockKind]> = [
       [['@ '], 'fact'],
       [['! ', '！ '], 'claim'],
@@ -201,13 +285,19 @@ export function EssayCanvas({
     for (const [prefixes, targetKind] of triggers) {
       for (const prefix of prefixes) {
         if (nextVal.startsWith(prefix)) {
-          onUpdateBlockKind(block.id, targetKind);
-          onUpdateBlockText(block.id, nextVal.slice(prefix.length));
+          const stripped = nextVal.slice(prefix.length);
+          const shiftedStart = Math.max(0, meta.selectionStart - prefix.length);
+          const shiftedEnd = Math.max(shiftedStart, meta.selectionEnd - prefix.length);
+          onConvertBlockKindAndText(block.id, targetKind, stripped, {
+            ...meta,
+            selectionStart: shiftedStart,
+            selectionEnd: shiftedEnd,
+          });
           return;
         }
       }
     }
-    onUpdateBlockText(block.id, nextVal);
+    onUpdateBlockText(block.id, nextVal, meta);
   }
 
   function handleBlockKeyDown(
@@ -227,7 +317,8 @@ export function EssayCanvas({
       return;
     }
 
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    // Enter inserts a normal newline inside the atom; Cmd/Ctrl+Enter creates a new atom below.
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.altKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       const nextKind: BlockKind = block.kind === 'fact' ? 'fact' : 'claim';
       const newId = onInsertBlockBelow(block.id, nextKind, block.depth);
@@ -293,12 +384,21 @@ export function EssayCanvas({
   const inSelectionMode = selectedCount > 0;
 
   return (
-    <div className="mx-auto w-full max-w-[760px] px-5 pb-32 pt-9 sm:px-10 sm:pt-12">
+    <div
+      ref={canvasRef}
+      data-thinker-canvas-editor="true"
+      className="mx-auto w-full max-w-[760px] px-5 pb-32 pt-9 sm:px-10 sm:pt-12"
+    >
       {/* Topic & Scope */}
       <div className="mb-8 space-y-2 border-b border-[var(--border)] pb-6">
         <AutoResizeTextarea
+          textareaRef={(el) => {
+            titleRef.current = el;
+          }}
+          dataField="title"
           value={title}
           onChange={onChangeTitle}
+          onBlur={onSealHistory}
           maxLength={MAX_TITLE_CHARS}
           placeholder={t('titlePlaceholder')}
           className="text-2xl font-bold leading-snug tracking-tight sm:text-[28px]"
@@ -309,8 +409,13 @@ export function EssayCanvas({
           </div>
         )}
         <AutoResizeTextarea
+          textareaRef={(el) => {
+            subtitleRef.current = el;
+          }}
+          dataField="subtitle"
           value={subtitle}
           onChange={onChangeSubtitle}
+          onBlur={onSealHistory}
           maxLength={MAX_SUBTITLE_CHARS}
           placeholder={t('subtitlePlaceholder')}
           className="text-sm leading-relaxed text-[var(--muted-foreground)]"
@@ -595,10 +700,12 @@ export function EssayCanvas({
                   if (el) blockRefs.current.set(block.id, el);
                   else blockRefs.current.delete(block.id);
                 }}
+                dataBlockId={block.id}
                 value={block.text}
-                onChange={(val) => handleSmartTextChange(block, val)}
+                onChange={(val, meta) => handleSmartTextChange(block, val, meta)}
                 onKeyDown={(e) => handleBlockKeyDown(e, block, index)}
                 onFocus={() => onFocusBlock(block.id)}
+                onBlur={onSealHistory}
                 maxLength={MAX_BLOCK_CHARS}
                 placeholder={index === 0 ? t('blockPlaceholder') : ''}
                 className={blockTypography(block.kind)}

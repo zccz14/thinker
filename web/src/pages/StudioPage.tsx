@@ -9,9 +9,11 @@ import {
   Languages,
   Moon,
   PanelLeft,
+  Redo2,
   Scale,
   Sparkles,
   Sun,
+  Undo2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -47,13 +49,25 @@ import {
   type WorkbenchKind,
 } from '../lib/markup';
 import {
+  computeBeforeCaret,
+  DocumentHistory,
+  isCanvasUndoShortcut,
+  isExternalEditableElement,
+  readLiveCanvasFocus,
+  snapshotsContentEqual,
+  type DocumentHistorySnapshot,
+  type FocusRestoreRequest,
+  type HistoryCounts,
+  type HistoryFocusState,
+} from '../lib/history';
+import {
   createEditorSession,
   DocumentSaveCoordinator,
   isSameSessionTarget,
   type EditorSession,
 } from '../lib/session';
 import { loadLocalConfig, saveLocalConfig, type ThinkerLocalConfig } from '../lib/workspace';
-import { EssayCanvas } from '../components/EssayCanvas';
+import { EssayCanvas, type TextEditMeta } from '../components/EssayCanvas';
 import { ExportDialog } from '../components/ExportDialog';
 import { NavDrawer } from '../components/NavDrawer';
 import { SettingsDialog } from '../components/SettingsDialog';
@@ -136,13 +150,39 @@ export function StudioPage({
   const [conflictOpen, setConflictOpen] = useState(false);
   const [resolvingConflict, setResolvingConflict] = useState(false);
 
+  const [historyCounts, setHistoryCounts] = useState<HistoryCounts>({
+    canUndo: false,
+    canRedo: false,
+    pastLength: 0,
+    futureLength: 0,
+  });
+  const [focusRequest, setFocusRequest] = useState<FocusRestoreRequest | null>(null);
+
   const bootstrappedWorkspaceRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiBusyRef = useRef<WorkbenchTab | null>(null);
   const loadSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const focusSeqRef = useRef(0);
+  const offlineDraftRef = useRef(offlineDraft);
+  offlineDraftRef.current = offlineDraft;
+  const focusedBlockIdRef = useRef(focusedBlockId);
+  focusedBlockIdRef.current = focusedBlockId;
   const untitledRef = useRef(t('untitledEssay'));
   untitledRef.current = t('untitledEssay');
+
+  const historyRef = useRef<DocumentHistory | null>(null);
+  if (!historyRef.current) {
+    historyRef.current = new DocumentHistory({
+      onChange: setHistoryCounts,
+    });
+  }
+  const history = historyRef.current;
+
+  const requestFocusRestore = useCallback((focus: HistoryFocusState) => {
+    focusSeqRef.current += 1;
+    setFocusRequest({ ...focus, seq: focusSeqRef.current });
+  }, []);
 
   useEffect(() => {
     if (initialBoot.legacyKeyScrubbed) {
@@ -262,21 +302,28 @@ export function StudioPage({
                 },
         };
 
+        const nextFocusId =
+          focusedBlockIdRef.current &&
+          normalizedDoc.markup.blocks.some((b) => b.id === focusedBlockIdRef.current)
+            ? focusedBlockIdRef.current
+            : (normalizedDoc.markup.blocks[0]?.id ?? null);
         coordinator.setSession(createEditorSession(workspaceToken, normalizedDoc));
+        history.reset({
+          title: normalizedDoc.title,
+          subtitle: normalizedDoc.subtitle,
+          markup: normalizedDoc.markup,
+          focus: { target: 'block', blockId: nextFocusId },
+        });
         setWorkbenchEntries(data.workbench);
         setSelectedFactIds(new Set());
         setConflictOpen(false);
-        setFocusedBlockId((prev) =>
-          prev && normalizedDoc.markup.blocks.some((b) => b.id === prev)
-            ? prev
-            : (normalizedDoc.markup.blocks[0]?.id ?? null),
-        );
+        setFocusedBlockId(nextFocusId);
       } catch (err) {
         if ((err as Error).name === 'AbortError' || seq !== loadSeqRef.current) return;
         toast.error(err instanceof ApiError ? err.message : (err as Error).message);
       }
     },
-    [coordinator],
+    [coordinator, history],
   );
 
   useEffect(() => {
@@ -296,14 +343,23 @@ export function StudioPage({
         setActiveDocId(res.document.id);
       })
       .catch(() => {
+        const firstId = starter.markup.blocks[0]?.id ?? null;
+        offlineDraftRef.current = starter;
         setOfflineDraft(starter);
-        setFocusedBlockId(starter.markup.blocks[0]?.id ?? null);
+        history.reset({
+          title: starter.title,
+          subtitle: starter.subtitle,
+          markup: starter.markup,
+          focus: { target: 'block', blockId: firstId },
+        });
+        setFocusedBlockId(firstId);
       });
   }, [docsQuery.data, config.workspaceToken, lang, queryClient]);
 
   useEffect(() => {
     if (!activeDocId) {
       coordinator.setSession(null);
+      history.reset(null);
       setWorkbenchEntries([]);
       setSelectedFactIds(new Set());
       return;
@@ -319,6 +375,14 @@ export function StudioPage({
   const subtitle = session ? session.subtitle : offlineDraft.subtitle;
   const markup = session ? session.markup : offlineDraft.markup;
 
+  const readCurrentDoc = useCallback(() => {
+    const current = coordinator.getSession();
+    if (current) {
+      return { title: current.title, subtitle: current.subtitle, markup: current.markup };
+    }
+    return offlineDraftRef.current;
+  }, [coordinator]);
+
   const applyDocumentEdit = useCallback(
     (
       updater: (curr: { title: string; subtitle: string; markup: ThinkerMarkup }) => {
@@ -326,21 +390,121 @@ export function StudioPage({
         subtitle?: string;
         markup?: ThinkerMarkup;
       },
+      options?: {
+        mode?: 'discrete' | 'coalesce';
+        coalesceKey?: string;
+        prevText?: string;
+        nextText?: string;
+        isComposing?: boolean;
+        beforeFocus?: HistoryFocusState;
+        afterFocus?: HistoryFocusState;
+      },
     ) => {
+      const curr = readCurrentDoc();
+      const patch = updater(curr);
+      const nextDoc = {
+        title: patch.title ?? curr.title,
+        subtitle: patch.subtitle ?? curr.subtitle,
+        markup: patch.markup ?? curr.markup,
+      };
+
+      if (snapshotsContentEqual(curr, nextDoc)) {
+        return;
+      }
+
+      const beforeFocus = options?.beforeFocus ?? readLiveCanvasFocus(focusedBlockIdRef.current);
+      const afterFocus = options?.afterFocus ?? beforeFocus;
+
+      if (!history.getPresent()) {
+        history.reset({ ...curr, focus: beforeFocus });
+      }
+
+      history.commit(
+        { ...nextDoc, focus: afterFocus },
+        {
+          mode: options?.mode ?? 'discrete',
+          coalesceKey: options?.coalesceKey,
+          prevText: options?.prevText,
+          nextText: options?.nextText,
+          isComposing: options?.isComposing,
+          beforeFocus,
+        },
+      );
+
       const current = coordinator.getSession();
       if (current) {
-        const patch = updater({
-          title: current.title,
-          subtitle: current.subtitle,
-          markup: current.markup,
-        });
         coordinator.applyEdit(patch);
       } else {
-        setOfflineDraft((prev) => ({ ...prev, ...updater(prev) }));
+        offlineDraftRef.current = nextDoc;
+        setOfflineDraft(nextDoc);
       }
     },
-    [coordinator],
+    [coordinator, history, readCurrentDoc],
   );
+
+  const applyHistorySnapshot = useCallback(
+    (snap: DocumentHistorySnapshot) => {
+      const current = coordinator.getSession();
+      if (current) {
+        coordinator.applyEdit({
+          title: snap.title,
+          subtitle: snap.subtitle,
+          markup: snap.markup,
+        });
+      } else {
+        const nextDraft = {
+          title: snap.title,
+          subtitle: snap.subtitle,
+          markup: snap.markup,
+        };
+        offlineDraftRef.current = nextDraft;
+        setOfflineDraft(nextDraft);
+      }
+
+      const validFactIds = new Set(
+        snap.markup.blocks.filter((b) => b.kind === 'fact').map((b) => b.id),
+      );
+      setSelectedFactIds((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (validFactIds.has(id)) next.add(id);
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
+
+      const resolvedBlockId =
+        snap.focus.blockId && snap.markup.blocks.some((b) => b.id === snap.focus.blockId)
+          ? snap.focus.blockId
+          : (snap.markup.blocks[0]?.id ?? null);
+      setFocusedBlockId(resolvedBlockId);
+      requestFocusRestore({
+        ...snap.focus,
+        blockId: resolvedBlockId,
+      });
+    },
+    [coordinator, requestFocusRestore],
+  );
+
+  const handleUndo = useCallback(() => {
+    const liveFocus = readLiveCanvasFocus(focusedBlockIdRef.current);
+    const prev = history.undo(liveFocus);
+    if (!prev) return;
+    applyHistorySnapshot(prev);
+  }, [applyHistorySnapshot, history]);
+
+  const handleRedo = useCallback(() => {
+    const liveFocus = readLiveCanvasFocus(focusedBlockIdRef.current);
+    const next = history.redo(liveFocus);
+    if (!next) return;
+    applyHistorySnapshot(next);
+  }, [applyHistorySnapshot, history]);
+
+  const handleSealHistory = useCallback(() => {
+    history.sealCoalesce();
+  }, [history]);
 
   const flashHighlight = useCallback((ids: string[]) => {
     if (ids.length === 0) return;
@@ -432,6 +596,12 @@ export function StudioPage({
         markup: current.markup,
       });
       coordinator.setSession(createEditorSession(current.workspaceToken, res.document));
+      history.reset({
+        title: res.document.title,
+        subtitle: res.document.subtitle,
+        markup: res.document.markup,
+        focus: { target: 'block', blockId: res.document.markup.blocks[0]?.id ?? null },
+      });
       setWorkbenchEntries([]);
       setSelectedFactIds(new Set());
       setActiveDocId(res.document.id);
@@ -682,6 +852,16 @@ export function StudioPage({
       }
       if (anyModalOpen) return;
 
+      const undoAction = isCanvasUndoShortcut(e);
+      if (undoAction) {
+        if (document.querySelector('[role="dialog"]')) return;
+        if (isExternalEditableElement(document.activeElement)) return;
+        e.preventDefault();
+        if (undoAction === 'undo') handleUndo();
+        else handleRedo();
+        return;
+      }
+
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       const lower = e.key.toLowerCase();
@@ -712,6 +892,8 @@ export function StudioPage({
     anchoredBlock,
     conflictOpen,
     exportOpen,
+    handleRedo,
+    handleUndo,
     navOpen,
     settingsOpen,
     shortcutsOpen,
@@ -720,15 +902,133 @@ export function StudioPage({
     workbenchTab,
   ]);
 
-  const handleUpdateBlockText = (blockId: string, nextText: string) => {
-    applyDocumentEdit((curr) => ({
-      markup: {
-        ...curr.markup,
-        blocks: curr.markup.blocks.map((b) =>
-          b.id === blockId ? updateBlockTextWithProvenance(b, nextText) : b,
-        ),
+  const handleChangeTitle = (nextTitle: string, meta: TextEditMeta) => {
+    const curr = readCurrentDoc();
+    const beforePos = computeBeforeCaret(curr.title, nextTitle, meta.selectionStart);
+    applyDocumentEdit(() => ({ title: nextTitle }), {
+      mode: 'coalesce',
+      coalesceKey: 'title',
+      prevText: curr.title,
+      nextText: nextTitle,
+      isComposing: meta.isComposing,
+      beforeFocus: {
+        target: 'title',
+        blockId: focusedBlockIdRef.current,
+        selectionStart: beforePos,
+        selectionEnd: beforePos,
       },
-    }));
+      afterFocus: {
+        target: 'title',
+        blockId: focusedBlockIdRef.current,
+        selectionStart: meta.selectionStart,
+        selectionEnd: meta.selectionEnd,
+      },
+    });
+  };
+
+  const handleChangeSubtitle = (nextSubtitle: string, meta: TextEditMeta) => {
+    const curr = readCurrentDoc();
+    const beforePos = computeBeforeCaret(curr.subtitle, nextSubtitle, meta.selectionStart);
+    applyDocumentEdit(() => ({ subtitle: nextSubtitle }), {
+      mode: 'coalesce',
+      coalesceKey: 'subtitle',
+      prevText: curr.subtitle,
+      nextText: nextSubtitle,
+      isComposing: meta.isComposing,
+      beforeFocus: {
+        target: 'subtitle',
+        blockId: focusedBlockIdRef.current,
+        selectionStart: beforePos,
+        selectionEnd: beforePos,
+      },
+      afterFocus: {
+        target: 'subtitle',
+        blockId: focusedBlockIdRef.current,
+        selectionStart: meta.selectionStart,
+        selectionEnd: meta.selectionEnd,
+      },
+    });
+  };
+
+  const handleUpdateBlockText = (blockId: string, nextText: string, meta: TextEditMeta) => {
+    const curr = readCurrentDoc();
+    const existing = curr.markup.blocks.find((b) => b.id === blockId);
+    const prevText = existing?.text ?? '';
+    const beforePos = computeBeforeCaret(prevText, nextText, meta.selectionStart);
+    applyDocumentEdit(
+      (doc) => ({
+        markup: {
+          ...doc.markup,
+          blocks: doc.markup.blocks.map((b) =>
+            b.id === blockId ? updateBlockTextWithProvenance(b, nextText) : b,
+          ),
+        },
+      }),
+      {
+        mode: 'coalesce',
+        coalesceKey: `block:${blockId}`,
+        prevText,
+        nextText,
+        isComposing: meta.isComposing,
+        beforeFocus: {
+          target: 'block',
+          blockId,
+          selectionStart: beforePos,
+          selectionEnd: beforePos,
+        },
+        afterFocus: {
+          target: 'block',
+          blockId,
+          selectionStart: meta.selectionStart,
+          selectionEnd: meta.selectionEnd,
+        },
+      },
+    );
+  };
+
+  const handleConvertBlockKindAndText = (
+    blockId: string,
+    kind: BlockKind,
+    nextText: string,
+    meta: TextEditMeta,
+  ) => {
+    if (kind !== 'fact') {
+      setSelectedFactIds((prev) => {
+        if (!prev.has(blockId)) return prev;
+        const next = new Set(prev);
+        next.delete(blockId);
+        return next;
+      });
+    }
+    const curr = readCurrentDoc();
+    const prevText = curr.markup.blocks.find((b) => b.id === blockId)?.text ?? '';
+    applyDocumentEdit(
+      (doc) => ({
+        markup: {
+          ...doc.markup,
+          blocks: doc.markup.blocks.map((b) =>
+            b.id === blockId
+              ? { ...updateBlockTextWithProvenance(b, nextText), kind }
+              : b,
+          ),
+        },
+      }),
+      {
+        mode: 'discrete',
+        beforeFocus: {
+          target: 'block',
+          blockId,
+          selectionStart: prevText.length,
+          selectionEnd: prevText.length,
+        },
+        afterFocus: {
+          target: 'block',
+          blockId,
+          selectionStart: meta.selectionStart,
+          selectionEnd: meta.selectionEnd,
+        },
+      },
+    );
   };
 
   const handleUpdateBlockKind = (blockId: string, kind: BlockKind) => {
@@ -740,38 +1040,47 @@ export function StudioPage({
         return next;
       });
     }
-    applyDocumentEdit((curr) => ({
-      markup: {
-        ...curr.markup,
-        blocks: curr.markup.blocks.map((b) =>
-          b.id === blockId ? { ...b, kind, updatedAt: new Date().toISOString() } : b,
-        ),
-      },
-    }));
+    applyDocumentEdit(
+      (curr) => ({
+        markup: {
+          ...curr.markup,
+          blocks: curr.markup.blocks.map((b) =>
+            b.id === blockId ? { ...b, kind, updatedAt: new Date().toISOString() } : b,
+          ),
+        },
+      }),
+      { mode: 'discrete' },
+    );
   };
 
   const handleUpdateBlockDepth = (blockId: string, depth: BlockDepth) => {
-    applyDocumentEdit((curr) => ({
-      markup: {
-        ...curr.markup,
-        blocks: curr.markup.blocks.map((b) =>
-          b.id === blockId ? { ...b, depth, updatedAt: new Date().toISOString() } : b,
-        ),
-      },
-    }));
+    applyDocumentEdit(
+      (curr) => ({
+        markup: {
+          ...curr.markup,
+          blocks: curr.markup.blocks.map((b) =>
+            b.id === blockId ? { ...b, depth, updatedAt: new Date().toISOString() } : b,
+          ),
+        },
+      }),
+      { mode: 'discrete' },
+    );
   };
 
   const handleMoveBlock = (blockId: string, direction: 'up' | 'down') => {
-    applyDocumentEdit((curr) => {
-      const idx = curr.markup.blocks.findIndex((b) => b.id === blockId);
-      if (idx === -1) return {};
-      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-      if (targetIdx < 0 || targetIdx >= curr.markup.blocks.length) return {};
-      const nextBlocks = [...curr.markup.blocks];
-      const [moved] = nextBlocks.splice(idx, 1);
-      nextBlocks.splice(targetIdx, 0, moved);
-      return { markup: { ...curr.markup, blocks: nextBlocks } };
-    });
+    applyDocumentEdit(
+      (curr) => {
+        const idx = curr.markup.blocks.findIndex((b) => b.id === blockId);
+        if (idx === -1) return {};
+        const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+        if (targetIdx < 0 || targetIdx >= curr.markup.blocks.length) return {};
+        const nextBlocks = [...curr.markup.blocks];
+        const [moved] = nextBlocks.splice(idx, 1);
+        nextBlocks.splice(targetIdx, 0, moved);
+        return { markup: { ...curr.markup, blocks: nextBlocks } };
+      },
+      { mode: 'discrete' },
+    );
   };
 
   const handleInsertBlockBelow = (
@@ -780,19 +1089,30 @@ export function StudioPage({
     depth: BlockDepth = 0,
   ): string => {
     const fresh = createHumanBlock(kind, '', depth);
-    applyDocumentEdit((curr) => {
-      const idx = curr.markup.blocks.findIndex((b) => b.id === afterBlockId);
-      const nextBlocks = [...curr.markup.blocks];
-      nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, fresh);
-      return { markup: { ...curr.markup, blocks: nextBlocks } };
-    });
+    applyDocumentEdit(
+      (curr) => {
+        const idx = curr.markup.blocks.findIndex((b) => b.id === afterBlockId);
+        const nextBlocks = [...curr.markup.blocks];
+        nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, fresh);
+        return { markup: { ...curr.markup, blocks: nextBlocks } };
+      },
+      {
+        mode: 'discrete',
+        afterFocus: {
+          target: 'block',
+          blockId: fresh.id,
+          selectionStart: 0,
+          selectionEnd: 0,
+        },
+      },
+    );
     setFocusedBlockId(fresh.id);
     return fresh.id;
   };
 
   const handleDeleteBlock = (blockId: string) => {
     const currSession = coordinator.getSession();
-    const currBlocks = currSession ? currSession.markup.blocks : offlineDraft.markup.blocks;
+    const currBlocks = currSession ? currSession.markup.blocks : offlineDraftRef.current.markup.blocks;
     if (currBlocks.length <= 1) return;
     const idx = currBlocks.findIndex((b) => b.id === blockId);
     if (idx === -1) return;
@@ -808,15 +1128,34 @@ export function StudioPage({
       return next;
     });
 
-    applyDocumentEdit((curr) => {
-      if (curr.markup.blocks.length <= 1) return {};
-      return {
-        markup: {
-          ...curr.markup,
-          blocks: curr.markup.blocks.filter((b) => b.id !== blockId),
+    applyDocumentEdit(
+      (curr) => {
+        if (curr.markup.blocks.length <= 1) return {};
+        return {
+          markup: {
+            ...curr.markup,
+            blocks: curr.markup.blocks.filter((b) => b.id !== blockId),
+          },
+        };
+      },
+      {
+        mode: 'discrete',
+        beforeFocus: {
+          target: 'block',
+          blockId: removed.id,
+          selectionStart: removed.text.length,
+          selectionEnd: removed.text.length,
         },
-      };
-    });
+        afterFocus: neighbor
+          ? {
+              target: 'block',
+              blockId: neighbor.id,
+              selectionStart: neighbor.text.length,
+              selectionEnd: neighbor.text.length,
+            }
+          : undefined,
+      },
+    );
     if (neighbor) setFocusedBlockId(neighbor.id);
 
     if (removed.text.trim()) {
@@ -832,12 +1171,34 @@ export function StudioPage({
             ) {
               return;
             }
-            applyDocumentEdit((curr) => {
-              if (curr.markup.blocks.some((b) => b.id === removed.id)) return {};
-              const nextBlocks = [...curr.markup.blocks];
-              nextBlocks.splice(Math.min(idx, nextBlocks.length), 0, removed);
-              return { markup: { ...curr.markup, blocks: nextBlocks } };
-            });
+            const topPast = history.peekPast();
+            const liveDoc = readCurrentDoc();
+            if (
+              topPast &&
+              topPast.markup.blocks.some((b) => b.id === removed.id) &&
+              !liveDoc.markup.blocks.some((b) => b.id === removed.id)
+            ) {
+              handleUndo();
+              flashHighlight([removed.id]);
+              return;
+            }
+            applyDocumentEdit(
+              (curr) => {
+                if (curr.markup.blocks.some((b) => b.id === removed.id)) return {};
+                const nextBlocks = [...curr.markup.blocks];
+                nextBlocks.splice(Math.min(idx, nextBlocks.length), 0, removed);
+                return { markup: { ...curr.markup, blocks: nextBlocks } };
+              },
+              {
+                mode: 'discrete',
+                afterFocus: {
+                  target: 'block',
+                  blockId: removed.id,
+                  selectionStart: removed.text.length,
+                  selectionEnd: removed.text.length,
+                },
+              },
+            );
             setFocusedBlockId(removed.id);
             flashHighlight([removed.id]);
           },
@@ -863,12 +1224,23 @@ export function StudioPage({
       createAdoptedAiBlock(it.text.trim(), workbenchKind, targetKind, targetDepth, it.sources),
     );
 
-    applyDocumentEdit((curr) => {
-      const idx = anchorId ? curr.markup.blocks.findIndex((b) => b.id === anchorId) : -1;
-      const nextBlocks = [...curr.markup.blocks];
-      nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, ...adoptedBlocks);
-      return { markup: { ...curr.markup, blocks: nextBlocks } };
-    });
+    applyDocumentEdit(
+      (curr) => {
+        const idx = anchorId ? curr.markup.blocks.findIndex((b) => b.id === anchorId) : -1;
+        const nextBlocks = [...curr.markup.blocks];
+        nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, ...adoptedBlocks);
+        return { markup: { ...curr.markup, blocks: nextBlocks } };
+      },
+      {
+        mode: 'discrete',
+        afterFocus: {
+          target: 'block',
+          blockId: adoptedBlocks[0].id,
+          selectionStart: 0,
+          selectionEnd: 0,
+        },
+      },
+    );
 
     if (workbenchKind === 'induction') {
       setSelectedFactIds(new Set());
@@ -903,14 +1275,25 @@ export function StudioPage({
       'question',
       anchoredBlock?.depth ?? 0,
     );
-    applyDocumentEdit((curr) => {
-      const idx = focusedBlockId
-        ? curr.markup.blocks.findIndex((b) => b.id === focusedBlockId)
-        : -1;
-      const nextBlocks = [...curr.markup.blocks];
-      nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, questionNode);
-      return { markup: { ...curr.markup, blocks: nextBlocks } };
-    });
+    applyDocumentEdit(
+      (curr) => {
+        const idx = focusedBlockId
+          ? curr.markup.blocks.findIndex((b) => b.id === focusedBlockId)
+          : -1;
+        const nextBlocks = [...curr.markup.blocks];
+        nextBlocks.splice(idx === -1 ? nextBlocks.length : idx + 1, 0, questionNode);
+        return { markup: { ...curr.markup, blocks: nextBlocks } };
+      },
+      {
+        mode: 'discrete',
+        afterFocus: {
+          target: 'block',
+          blockId: questionNode.id,
+          selectionStart: 0,
+          selectionEnd: 0,
+        },
+      },
+    );
     setFocusedBlockId(questionNode.id);
     flashHighlight([questionNode.id]);
     toast.success(t('savedAsQuestionToast'));
@@ -974,6 +1357,7 @@ export function StudioPage({
       await queryClient.invalidateQueries({ queryKey: ['style-samples', config.workspaceToken] });
       if (id === activeDocId) {
         coordinator.setSession(null);
+        history.reset(null);
         setWorkbenchEntries([]);
         setSelectedFactIds(new Set());
         const remaining = documents.filter((d) => d.id !== id);
@@ -1012,6 +1396,7 @@ export function StudioPage({
 
     bootstrappedWorkspaceRef.current = null;
     coordinator.setSession(null);
+    history.reset(null);
     setWorkbenchEntries([]);
     setSelectedFactIds(new Set());
     setActiveDocId(null);
@@ -1085,6 +1470,29 @@ export function StudioPage({
         </div>
 
         <div className="flex items-center gap-1">
+          <div className="mr-0.5 flex items-center gap-0.5">
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={!historyCounts.canUndo}
+              onClick={handleUndo}
+              title={t('undoTooltip')}
+              aria-label={t('undoTooltip')}
+            >
+              <Undo2 className="h-4 w-4" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={!historyCounts.canRedo}
+              onClick={handleRedo}
+              title={t('redoTooltip')}
+              aria-label={t('redoTooltip')}
+            >
+              <Redo2 className="h-4 w-4" />
+            </Button>
+          </div>
+
           <Button
             variant={workbenchOpen && workbenchTab !== 'audit' ? 'default' : 'outline'}
             size="xs"
@@ -1187,22 +1595,27 @@ export function StudioPage({
             subtitle={subtitle}
             blocks={markup.blocks}
             focusedBlockId={focusedBlockId}
+            focusRequest={focusRequest}
             selectedFactIds={selectedFactIds}
             highlightedBlockIds={highlightedBlockIds}
             scrollTargetBlockId={scrollTargetBlockId}
             workbenchCountByBlock={workbenchCountByBlock}
-            onChangeTitle={(v) => applyDocumentEdit(() => ({ title: v }))}
-            onChangeSubtitle={(v) => applyDocumentEdit(() => ({ subtitle: v }))}
+            onChangeTitle={handleChangeTitle}
+            onChangeSubtitle={handleChangeSubtitle}
             onFocusBlock={setFocusedBlockId}
             onToggleSelectFact={handleToggleSelectFact}
             onClearSelectedFacts={handleClearSelectedFacts}
             onSummonInduction={handleSummonInduction}
             onUpdateBlockText={handleUpdateBlockText}
+            onConvertBlockKindAndText={handleConvertBlockKindAndText}
             onUpdateBlockKind={handleUpdateBlockKind}
             onUpdateBlockDepth={handleUpdateBlockDepth}
             onMoveBlock={handleMoveBlock}
             onInsertBlockBelow={handleInsertBlockBelow}
             onDeleteBlock={handleDeleteBlock}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onSealHistory={handleSealHistory}
             onSummonWorkbench={handleSummonWorkbench}
           />
         </main>
@@ -1352,12 +1765,16 @@ export function StudioPage({
         <div className="space-y-4 text-xs">
           <div className="space-y-2">
             {[
+              ['Enter', t('shortcutNewline')],
+              ['⌘ / Ctrl + Enter', t('shortcutNewBlock')],
+              ['⌘ / Ctrl + Z', t('shortcutUndo')],
+              ['⌘ / Ctrl + Shift + Z', t('shortcutRedo')],
+              ['Tab / Shift + Tab', t('shortcutIndent')],
               ['⌘ / Ctrl + K', t('shortcutWorkbench')],
               ['⌘ / Ctrl + Shift + R', t('shortcutResearch')],
               ['⌘ / Ctrl + Shift + D', t('shortcutDeduce')],
               ['⌘ / Ctrl + Shift + S', t('shortcutAudit')],
               ['⌘ / Ctrl + E', t('shortcutExport')],
-              ['Tab / Shift + Tab', t('shortcutIndent')],
               ['Esc', t('shortcutEsc')],
             ].map(([keys, label]) => (
               <div key={keys} className="flex items-center justify-between gap-2">
