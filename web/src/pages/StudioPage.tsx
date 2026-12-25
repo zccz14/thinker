@@ -54,6 +54,7 @@ import {
   isCanvasUndoShortcut,
   isExternalEditableElement,
   readLiveCanvasFocus,
+  reorderBlocks,
   snapshotsContentEqual,
   type DocumentHistorySnapshot,
   type FocusRestoreRequest,
@@ -1073,14 +1074,41 @@ export function StudioPage({
         const idx = curr.markup.blocks.findIndex((b) => b.id === blockId);
         if (idx === -1) return {};
         const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-        if (targetIdx < 0 || targetIdx >= curr.markup.blocks.length) return {};
-        const nextBlocks = [...curr.markup.blocks];
-        const [moved] = nextBlocks.splice(idx, 1);
-        nextBlocks.splice(targetIdx, 0, moved);
+        const nextBlocks = reorderBlocks(curr.markup.blocks, idx, targetIdx);
+        if (nextBlocks === curr.markup.blocks) return {};
         return { markup: { ...curr.markup, blocks: nextBlocks } };
       },
       { mode: 'discrete' },
     );
+  };
+
+  const handleReorderBlock = (fromIndex: number, toIndex: number) => {
+    const currDoc = readCurrentDoc();
+    const moved = currDoc.markup.blocks[fromIndex];
+    if (!moved) return;
+    applyDocumentEdit(
+      (curr) => {
+        const nextBlocks = reorderBlocks(curr.markup.blocks, fromIndex, toIndex);
+        if (nextBlocks === curr.markup.blocks) return {};
+        return { markup: { ...curr.markup, blocks: nextBlocks } };
+      },
+      {
+        mode: 'discrete',
+        beforeFocus: {
+          target: 'block',
+          blockId: moved.id,
+          selectionStart: moved.text.length,
+          selectionEnd: moved.text.length,
+        },
+        afterFocus: {
+          target: 'block',
+          blockId: moved.id,
+          selectionStart: moved.text.length,
+          selectionEnd: moved.text.length,
+        },
+      },
+    );
+    setFocusedBlockId(moved.id);
   };
 
   const handleInsertBlockBelow = (
@@ -1435,7 +1463,7 @@ export function StudioPage({
           </Button>
           <div className="flex items-center gap-2">
             <ThinkerLogo className="h-6 w-6 shrink-0" />
-            <span className="text-sm font-semibold tracking-tight">{t('appName')}</span>
+            <span className="hidden text-sm font-semibold tracking-tight sm:inline">{t('appName')}</span>
           </div>
           <span className="hidden text-xs text-[var(--muted-foreground)] md:inline">·</span>
           <span className="hidden max-w-[260px] truncate text-xs text-[var(--muted-foreground)] md:inline">
@@ -1469,7 +1497,7 @@ export function StudioPage({
           )}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
           <div className="mr-0.5 flex items-center gap-0.5">
             <Button
               variant="ghost"
@@ -1611,6 +1639,7 @@ export function StudioPage({
             onUpdateBlockKind={handleUpdateBlockKind}
             onUpdateBlockDepth={handleUpdateBlockDepth}
             onMoveBlock={handleMoveBlock}
+            onReorderBlock={handleReorderBlock}
             onInsertBlockBelow={handleInsertBlockBelow}
             onDeleteBlock={handleDeleteBlock}
             onUndo={handleUndo}

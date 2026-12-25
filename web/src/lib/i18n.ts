@@ -50,6 +50,7 @@ export const ZH = {
   indentLess: '退回一层 (Shift+Tab)',
   moveUp: '上移节点',
   moveDown: '下移节点',
+  dragToReorder: '拖拽排序',
   // Node-aware actions & bottom-up fact induction
   generateClaims: '生成判断',
   verifyClaim: '查证 / 找反例',
@@ -280,6 +281,7 @@ export const EN: Record<DictKey, string> = {
   indentLess: 'Outdent (Shift+Tab)',
   moveUp: 'Move up',
   moveDown: 'Move down',
+  dragToReorder: 'Drag to reorder',
   generateClaims: 'Generate Claims',
   verifyClaim: 'Verify / Counter',
   selectFactForInduction: 'Select to induce',
