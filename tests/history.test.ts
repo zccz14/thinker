@@ -3,6 +3,7 @@ import {
   computeBeforeCaret,
   DocumentHistory,
   isCanvasUndoShortcut,
+  reorderBlocks,
   type DocumentHistorySnapshot,
 } from '../web/src/lib/history';
 import type { ThinkerBlock } from '../web/src/lib/markup';
@@ -261,5 +262,32 @@ describe('DocumentHistory (unified document-level undo/redo)', () => {
     expect(
       isCanvasUndoShortcut({ key: 'z', metaKey: true, ctrlKey: false, shiftKey: false, altKey: true }),
     ).toBeNull();
+  });
+
+  it('reorders blocks immutably for drag-and-drop and undoes/redoes the reorder in one step', () => {
+    const b1 = makeBlock('b1', 'One', 'fact', 0);
+    const b2 = makeBlock('b2', 'Two', 'claim', 0);
+    const b3 = makeBlock('b3', 'Three', 'question', 0);
+    const initial = [b1, b2, b3];
+
+    // No-op / out-of-bounds return same reference
+    expect(reorderBlocks(initial, 1, 1)).toBe(initial);
+    expect(reorderBlocks(initial, -1, 1)).toBe(initial);
+    expect(reorderBlocks(initial, 0, 99)).toBe(initial);
+
+    // Drag first to last
+    const moved = reorderBlocks(initial, 0, 2);
+    expect(moved.map((b) => b.id)).toEqual(['b2', 'b3', 'b1']);
+    expect(initial.map((b) => b.id)).toEqual(['b1', 'b2', 'b3']);
+
+    // Commit into DocumentHistory and verify single-step Undo/Redo
+    const history = new DocumentHistory();
+    history.reset(makeSnap(initial, 'b1'));
+    history.commit(makeSnap(moved, 'b1'), {
+      mode: 'discrete',
+      beforeFocus: { target: 'block', blockId: 'b1', selectionStart: 3, selectionEnd: 3 },
+    });
+    expect(history.undo()?.markup.blocks.map((b) => b.id)).toEqual(['b1', 'b2', 'b3']);
+    expect(history.redo()?.markup.blocks.map((b) => b.id)).toEqual(['b2', 'b3', 'b1']);
   });
 });

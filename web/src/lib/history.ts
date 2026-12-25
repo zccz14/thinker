@@ -335,3 +335,23 @@ export class DocumentHistory {
     return cloneSnapshot(this.present);
   }
 }
+
+export function reorderBlocks(
+  blocks: ThinkerBlock[],
+  fromIndex: number,
+  toIndex: number,
+): ThinkerBlock[] {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= blocks.length ||
+    toIndex >= blocks.length
+  ) {
+    return blocks;
+  }
+  const next = [...blocks];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}
